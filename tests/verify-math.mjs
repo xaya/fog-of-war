@@ -1,5 +1,6 @@
-// Independent BigInt arithmetic for the reference protocol. Known answers and
-// counterexamples test the specified cases, not privacy or the current game's wire.
+// Independent BigInt arithmetic for the reference two-flight membership test and
+// the wire-v8 sealed-envelope silent read. Known answers and counterexamples test
+// the specified cases, not a general privacy theorem.
 
 import { createHash } from "node:crypto";
 
@@ -284,6 +285,187 @@ function merkleVerify(leafIndex, leaf, path, root) {
   }
   check(JSON.stringify(recovered) === JSON.stringify(hidden),
         "enumeration recovers all real elements, not just the intended membership bit");
+}
+
+// ─── 5. point acceptance gate, inverse-scalar finishing, fixed-base dummies ───
+{
+  const BASE_G = bigToLe32(9n);
+  const SMALL_ORDER = [
+    0n,
+    1n,
+    325606250916557431795983626356110631294008115727848805560023387167927233504n,
+    39382357235489614581723060781553021112529911719440698176882885853963445705823n,
+    P - 1n,
+  ];
+  const pointAcceptable = (bytes) => {
+    const x = leToBig(bytes);
+    if (x >= P) return false;
+    return !SMALL_ORDER.includes(x);
+  };
+  check(
+    SMALL_ORDER.every((x) => {
+      const b = bigToLe32(x);
+      return !pointAcceptable(b) && ladder(COFACTOR8, b).every((v) => v === 0);
+    }),
+    "all 5 small-order x-coordinates satisfy 8*x == 0 and are rejected by pointAcceptable",
+  );
+  check(!pointAcceptable(bigToLe32(P)) && !pointAcceptable(bigToLe32(P + 1n)),
+        "pointAcceptable rejects non-canonical p and p + 1");
+
+  const mask252 = (digest) => {
+    const s = Uint8Array.from(digest);
+    s[31] &= 0x0f;
+    if (s.every((b) => b === 0)) s[0] = 1;
+    return s;
+  };
+  const petFinishInv = (seed, round, theirS, theirR) => {
+    if (!pointAcceptable(theirR)) return 0;
+    const alpha = leToBig(petScalar(seed, round));
+    const alphaInv = bigToLe32(pow(alpha, ELL - 2n, ELL));
+    const cand = ladder(alphaInv, theirR);
+    for (let i = 0; i < PAD; ++i)
+      if (Buffer.compare(Buffer.from(theirS.slice(i * 32, i * 32 + 32)), Buffer.from(cand)) === 0)
+        return 1;
+    return 0;
+  };
+  const sA = sha256(ascii("inv-a")), sB = sha256(ascii("inv-b"));
+  const fa = petBuild(sA, 5, 100, [100, 200, 300]);
+  const fb = petBuild(sB, 5, 200, [200, 100, 400]);
+  const rb = petRespond(sB, 5, fa.slice(PAD * 32));
+  check(petFinishInv(sA, 5, fb.slice(0, PAD * 32), rb) === 1 &&
+        petFinish(sA, 5, fb.slice(0, PAD * 32), rb) === 1,
+        "single-ladder inverse finishing matches petFinish on honest hit");
+  check(petFinishInv(sA, 5, new Uint8Array(PAD * 32), ZERO32) === 0,
+        "single-ladder inverse finishing rejects forged zero response");
+
+  // Known-answer scalar inversion checks (matching test_fow.cpp) & twist disagreement.
+  {
+    const seedA = Uint8Array.from({ length: 32 }, (_v, i) => 0x21 + i);
+    const a9 = leToBig(petScalar(seedA, 9));
+    check(Buffer.from(bigToLe32(pow(a9, ELL - 2n, ELL))).toString("hex") ===
+          "6e4b43463295f8d2fd2d4afb2be70d12df6d865a13b6199b87f32ecd44f4ba05",
+          "BigInt scalar inverse matches pinned C++ scalarInvModL known answer");
+    check(pow(1n, ELL - 2n, ELL) === 1n && pow(ELL - 1n, ELL - 2n, ELL) === ELL - 1n,
+          "BigInt modular-inversion self-check: 1^-1 = 1 and (L-1)^-1 = L-1 mod L");
+    const twistR = bigToLe32(2n);
+    const a5 = leToBig(petScalar(seedA, 5));
+    const twistSet = new Uint8Array(PAD * 32);
+    twistSet.set(ladder(bigToLe32(pow(a5, ELL - 2n, ELL)), twistR), 0);
+    check(pointAcceptable(twistR) &&
+          petFinishInv(seedA, 5, twistSet, twistR) === 1 &&
+          petFinish(seedA, 5, twistSet, twistR) === 0,
+          "outside the prime-order subgroup (canonical twist x=2), petFinishInv and petFinish disagree");
+  }
+
+  // ─── 6. sealed-envelope silent read & Dungeon Channel wire-v8 fixture ───────
+  // Independent BigInt reproduction of Dungeon Channel wire v8 (blob/rules.wasm
+  // sha256 79e88e71...): mapSeed 0x5EED1234, round 7, observer seat 0 at (21, 10)
+  // facing West (23 visible beam tiles), victim seat 1 at (18, 7) (Morton 541).
+  const SIL_PAD = 32;
+  const SIL_BOX_BYTES = 19;
+  const silSeedFromMaster = (master0) => sha256(cat(ascii("DCHY"), master0));
+  const silScalar = (silSeed, round, role) =>
+    mask252(sha256(cat(ascii("DCH" + role), silSeed, le32(round))));
+  const dummyPointBase = (seed, round, j) =>
+    ladder(mask252(sha256(cat(ascii("DCHD"), seed, le32(round), le16(j)))), BASE_G);
+  const silBuildSet = (silSeed, round, elems) => {
+    const delta = silScalar(silSeed, round, "H");
+    const entries = [];
+    for (let i = 0; i < SIL_PAD; ++i)
+      entries.push(i < elems.length ? ladder(delta, elementPoint(elems[i]))
+                                    : dummyPointBase(silSeed, round, i));
+    entries.sort(Buffer.compare);
+    return cat(...entries);
+  };
+  const silVictimPoint = (silSeed, round, own) =>
+    ladder(silScalar(silSeed, round, "G"), elementPoint(own));
+  const silBoxPad = (sharedX, victim, observer, round) =>
+    sha256(cat(ascii("DCHK"), sharedX, Uint8Array.from([victim, observer]), le16(round)))
+      .subarray(0, SIL_BOX_BYTES);
+  const silBoxBank = (silSeed, round, observerT, victim, observer, opening) => {
+    const rho = silScalar(silSeed, round, "G");
+    const out = new Uint8Array(SIL_PAD * SIL_BOX_BYTES);
+    for (let k = 0; k < SIL_PAD; ++k) {
+      const tk = observerT.slice(k * 32, (k + 1) * 32);
+      if (!pointAcceptable(tk)) throw new Error("unacceptable T point");
+      const pad = silBoxPad(ladder(rho, tk), victim, observer, round);
+      for (let b = 0; b < SIL_BOX_BYTES; ++b)
+        out[k * SIL_BOX_BYTES + b] = opening[b] ^ pad[b];
+    }
+    return out;
+  };
+  const silObserverPad = (silSeed, round, victimQ, victim, observer) => {
+    if (!pointAcceptable(victimQ)) throw new Error("unacceptable Q point");
+    return silBoxPad(ladder(silScalar(silSeed, round, "H"), victimQ), victim, observer, round);
+  };
+  const openBankForCommit = (pad, bank, victim, round, wantCommit) => {
+    let found = null;
+    for (let k = 0; k < SIL_PAD; ++k) {
+      const guess = new Uint8Array(SIL_BOX_BYTES);
+      for (let b = 0; b < SIL_BOX_BYTES; ++b)
+        guess[b] = bank[k * SIL_BOX_BYTES + b] ^ pad[b];
+      const c = sha256(cat(ascii("DCH1"), Uint8Array.from([victim]), le16(round), guess));
+      if (Buffer.compare(c, wantCommit) === 0 && found === null) found = guess;
+    }
+    return found;
+  };
+
+  const obsMaster0 = Uint8Array.from({ length: 32 }, (_v, i) => 0x10 + i);
+  const vicMaster0 = Uint8Array.from({ length: 32 }, (_v, i) => 0x50 + i);
+  const obsSil = silSeedFromMaster(obsMaster0);
+  const vicSil = silSeedFromMaster(vicMaster0);
+  check(Buffer.from(obsSil).toString("hex") ===
+        "287233c9d943144909dafe89bda78da53a6a01c17ec5699bdca7dfa000d81df7",
+        "wire-v8 observer silSeed matches pinned DCHY digest");
+  check(Buffer.from(vicSil).toString("hex") ===
+        "3a7f1aaa0fffb090e09dbc593ece946e5c0aeb9d50e2f85450a9edbcb22e8cac",
+        "wire-v8 victim silSeed matches pinned DCHY digest");
+
+  const obsBeam = [
+    541, 578, 584, 586, 577, 579, 585, 587, 609, 238, 580, 582,
+    588, 590, 612, 614, 581, 583, 589, 591, 613, 594, 600,
+  ];
+  const obsT = silBuildSet(obsSil, 7, obsBeam);
+  check(Buffer.from(sha256(obsT)).toString("hex") ===
+        "6316e72e11e6ad59993040d78bdada01ab196aff4487e5a8e3f88f64fd68bdba",
+        "wire-v8 sight/lock set T matches Dungeon Channel rules.wasm byte-for-byte");
+
+  const vicQ = silVictimPoint(vicSil, 7, 541);
+  check(Buffer.from(vicQ).toString("hex") ===
+        "3c5f9f29c903d6a60431229884da9c3e17d8a05ba376f3188ac84b729230d678",
+        "wire-v8 victim Q matches Dungeon Channel rules.wasm byte-for-byte");
+
+  // Derive victim's opening salt independently from vicMaster0 ("DCHA" -> pathSeed, "DCHS" -> salt).
+  const vicPathSeed = sha256(cat(ascii("DCHA"), vicMaster0));
+  const vicSalt = sha256(cat(ascii("DCHS"), vicPathSeed, le32(7))).subarray(0, 16);
+  const opening = cat(Uint8Array.from([18, 7, 0]), vicSalt);
+  check(Buffer.from(opening).toString("hex") === "12070019487aecb0b49a82968ddf62399c508b",
+        "wire-v8 victim opening tail derives independently from vicMaster0");
+
+  const vicCommit = sha256(cat(ascii("DCH1"), Uint8Array.from([1]), le16(7), opening));
+  check(Buffer.from(vicCommit).toString("hex") ===
+        "e07e82ba3794cf159582f5ac3889be25e3381ea8c98dd34744fc9315a881cd65",
+        "wire-v8 victim commitment C_{1,7} matches pinned DCH1 digest");
+
+  const bank = silBoxBank(vicSil, 7, obsT, 1, 0, opening);
+  check(Buffer.from(sha256(bank)).toString("hex") ===
+        "87e44db2e7ed46ee09b7607b5b5b270b5cd74df79e121b0d46aaab2f27ed5a9d",
+        "wire-v8 608-byte encrypted opening bank matches Dungeon Channel rules.wasm byte-for-byte");
+
+  const obsPad = silObserverPad(obsSil, 7, vicQ, 1, 0);
+  const recovered = openBankForCommit(obsPad, bank, 1, 7, vicCommit);
+  check(recovered !== null && Buffer.compare(Buffer.from(recovered), Buffer.from(opening)) === 0,
+        "observer silently recovers victim's exact 19-byte opening in 1 ladder");
+
+  const outPad = silObserverPad(obsSil, 7, silVictimPoint(vicSil, 7, 999), 1, 0);
+  check(openBankForCommit(outPad, bank, 1, 7, vicCommit) === null,
+        "out-of-beam victim yields no opening match");
+
+  const wrongSeatPad = silObserverPad(obsSil, 7, vicQ, 1, 2);
+  const wrongRoundPad = silObserverPad(obsSil, 8, vicQ, 1, 0);
+  check(openBankForCommit(wrongSeatPad, bank, 1, 7, vicCommit) === null &&
+        openBankForCommit(wrongRoundPad, bank, 1, 7, vicCommit) === null,
+        "bank is bound to (victim, observer, round) and fails under wrong observer or round");
 }
 
 console.log(`\n${checks} checks, ${failures} failures`);

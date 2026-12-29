@@ -1,9 +1,10 @@
-// Tests for the blinded sighting test.
+// Tests for the blinded sighting test and sealed-envelope silent read.
 //
-// RFC 7748 known answers, sampled group properties, directed membership and
-// Merkle openings. The independent BigInt implementation checks the same
-// historical fixture. These tests establish no general privacy theorem or
-// compatibility with the current game's wire format.
+// RFC 7748 known answers, sampled group properties, point acceptance gate,
+// single-ladder inverse finishing, directed membership, Merkle openings,
+// the historical 2026-08-01 fixture, and the current Dungeon Channel wire-v8
+// sealed-envelope silent-read fixture. The independent BigInt implementation
+// checks both fixtures and the stated counterexamples.
 #include "fow.hpp"
 #include "sha256.hpp"
 
@@ -144,7 +145,338 @@ void testHashToCurveLandsInThePrimeOrderSubgroup() {
     if (std::memcmp(all[i - 1], all[i], 32) == 0) ++dup;
   check(zero == 0 && dup == 0,
         "ALL 65,536 ELEMENT POINTS ARE NONZERO AND PAIRWISE DISTINCT");
+  int allAcceptable = 1;
+  for (int i = 0; i < 65536; ++i)
+    if (!fow::pointAcceptable(all[i])) allAcceptable = 0;
+  check(allAcceptable == 1, "ALL 65,536 ELEMENT POINTS PASS pointAcceptable");
   pass("hash-to-curve: Elligator 2, in the prime-order subgroup, distinct over the universe");
+}
+
+void testPointAcceptanceGateAndInverseFinishing() {
+  // All five canonical small-order x-coordinates (order dividing 8 on Curve25519 or twist)
+  // must be rejected AND must satisfy 8 * x == 0.
+  const char* smallHex[5] = {
+      "0000000000000000000000000000000000000000000000000000000000000000",
+      "0100000000000000000000000000000000000000000000000000000000000000",
+      "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+      "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+      "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+  };
+  const uint8_t eight[32] = {8};
+  const uint8_t zero[32] = {0};
+  for (int k = 0; k < 5; ++k) {
+    uint8_t pt[32], out[32];
+    check(hexTo(smallHex[k], pt, 32), "small-order point parses");
+    check(!fow::pointAcceptable(pt), "pointAcceptable rejects small-order point");
+    fow::scalarMult(eight, pt, out);
+    check(std::memcmp(out, zero, 32) == 0, "8 * small-order point == 0");
+  }
+  // Non-canonical encodings: p, p + 1, and valid point with bit 255 set.
+  uint8_t pLe[32], pPlus1[32], hiBit[32];
+  hexTo("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", pLe, 32);
+  hexTo("eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", pPlus1, 32);
+  fow::elementPoint(42, hiBit);
+  check(fow::pointAcceptable(hiBit), "canonical element point passes pointAcceptable");
+  hiBit[31] |= 0x80;
+  check(!fow::pointAcceptable(pLe) && !fow::pointAcceptable(pPlus1) &&
+            !fow::pointAcceptable(hiBit) && !fow::pointAcceptable(nullptr),
+        "pointAcceptable rejects p, p+1, bit-255-set, and null");
+
+  // scalarInvModL: boundary inputs (1, L-1, 0, L, L+1, all-0xFF) and pinned known-answer bytes.
+  uint8_t ell[32], ellMinus1[32], ellPlus1[32], allFF[32], one[32] = {1}, inv[32];
+  hexTo("edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010", ell, 32);
+  std::memcpy(ellMinus1, ell, 32); --ellMinus1[0];
+  std::memcpy(ellPlus1, ell, 32); ++ellPlus1[0];
+  std::memset(allFF, 0xFF, 32);
+  check(!fow::scalarInvModL(zero, inv) && !fow::scalarInvModL(ell, inv) &&
+            !fow::scalarInvModL(ellPlus1, inv) && !fow::scalarInvModL(allFF, inv) &&
+            !fow::scalarInvModL(nullptr, inv) && !fow::scalarInvModL(one, nullptr),
+        "scalarInvModL rejects 0, ell, ell+1, all-0xFF, and nulls");
+  check(fow::scalarInvModL(one, inv) && std::memcmp(inv, one, 32) == 0,
+        "scalarInvModL(1) == 1");
+  check(fow::scalarInvModL(ellMinus1, inv) && std::memcmp(inv, ellMinus1, 32) == 0,
+        "scalarInvModL(ell - 1) == ell - 1");
+  uint8_t seedA[32], seedB[32];
+  for (int i = 0; i < 32; ++i) { seedA[i] = (uint8_t)(0x21 + i); seedB[i] = (uint8_t)(0x81 + i); }
+  uint8_t alpha[32], wantInv[32], p[32], ap[32], back[32];
+  fow::petScalar(seedA, 9, alpha);
+  hexTo("6e4b43463295f8d2fd2d4afb2be70d12df6d865a13b6199b87f32ecd44f4ba05", wantInv, 32);
+  fow::elementPoint(777, p);
+  check(fow::scalarInvModL(alpha, inv) && std::memcmp(inv, wantInv, 32) == 0,
+        "scalarInvModL(petScalar(seedA, 9)) matches independent BigInt known answer");
+  fow::scalarMult(alpha, p, ap);
+  fow::scalarMult(inv, ap, back);
+  check(std::memcmp(back, p, 32) == 0, "alpha^-1 * (alpha * P) == P");
+
+  // petFinishInv agrees directly with petFinish on honest hits and misses, rejects forged zero,
+  // handles mixed canonical/non-canonical set entries, and can disagree on twist points.
+  const uint16_t setHit[] = {100, 200, 300};
+  const uint16_t setMiss[] = {200, 300, 400};
+  static uint8_t fa[fow::PET_BUILD_BYTES], fb[fow::PET_BUILD_BYTES];
+  uint8_t ra[32], rb[32];
+  fow::petBuild(seedA, 5, 100, setHit, 3, fa);
+  fow::petBuild(seedB, 5, 200, setHit, 3, fb);
+  fow::petRespond(seedA, 5, fb + fow::PET_PAD * 32, ra);
+  fow::petRespond(seedB, 5, fa + fow::PET_PAD * 32, rb);
+  const int hitA = fow::petFinish(seedA, 5, fb, rb);
+  const int hitB = fow::petFinish(seedB, 5, fa, ra);
+  check(hitA == 1 && fow::petFinishInv(seedA, 5, fb, rb) == hitA &&
+            hitB == 1 && fow::petFinishInv(seedB, 5, fa, ra) == hitB,
+        "petFinishInv matches petFinish directly on honest mutual hit (1 ladder)");
+  // Non-canonical entry alongside honest set entries does not disturb honest hit, whereas a
+  // non-canonical encoding of the matching entry itself fails to match canonical cand in petFinishInv.
+  {
+    uint8_t a5[32], a5Inv[32], cand[32];
+    fow::petScalar(seedA, 5, a5);
+    fow::scalarInvModL(a5, a5Inv);
+    fow::scalarMult(a5Inv, rb, cand);
+    int matchIdx = -1;
+    for (int k = 0; k < fow::PET_PAD; ++k) {
+      if (std::memcmp(fb + k * 32, cand, 32) == 0) { matchIdx = k; break; }
+    }
+    check(matchIdx >= 0, "located exact matching entry in honest flight fb");
+    if (matchIdx >= 0) {
+      const int otherIdx = (matchIdx == 0) ? 1 : 0;
+      static uint8_t mixed[fow::PET_BUILD_BYTES];
+      std::memcpy(mixed, fb, sizeof mixed);
+      std::memcpy(mixed + otherIdx * 32, pLe, 32);
+      check(fow::petFinishInv(seedA, 5, mixed, rb) == 1,
+            "unrelated non-canonical entry in theirS does not disrupt an honest match");
+      std::memcpy(mixed, fb, sizeof mixed);
+      mixed[matchIdx * 32 + 31] |= 0x80;  // non-canonical high-bit encoding of the matching x-coord
+      check(fow::petFinish(seedA, 5, mixed, rb) == 1 &&
+                fow::petFinishInv(seedA, 5, mixed, rb) == 0,
+            "non-canonical encoding of the matching entry misses in petFinishInv while raw petFinish accepts");
+    }
+  }
+  // Twist disagreement counterexample: canonical twist point x = 2 with S[0] = alpha^-1 * R.
+  {
+    uint8_t twistR[32] = {2}, a5[32], a5Inv[32], twistS0[32];
+    fow::petScalar(seedA, 5, a5);
+    fow::scalarInvModL(a5, a5Inv);
+    fow::scalarMult(a5Inv, twistR, twistS0);
+    static uint8_t twistSet[fow::PET_PAD * 32];
+    std::memset(twistSet, 0, sizeof twistSet);
+    std::memcpy(twistSet, twistS0, 32);
+    check(fow::pointAcceptable(twistR) &&
+              fow::petFinishInv(seedA, 5, twistSet, twistR) == 1 &&
+              fow::petFinish(seedA, 5, twistSet, twistR) == 0,
+          "outside the prime-order subgroup (canonical twist x=2), petFinishInv and petFinish disagree");
+  }
+  fow::petBuild(seedB, 5, 200, setMiss, 3, fb);
+  fow::petRespond(seedB, 5, fa + fow::PET_PAD * 32, rb);
+  const int missA = fow::petFinish(seedA, 5, fb, rb);
+  check(missA == 0 && fow::petFinishInv(seedA, 5, fb, rb) == missA,
+        "petFinishInv matches petFinish directly on honest miss");
+  std::memset(fb, 0, sizeof fb);
+  std::memset(rb, 0, sizeof rb);
+  check(fow::petFinishInv(seedA, 5, fb, rb) == 0,
+        "petFinishInv rejects forged all-zero set and response (returns 0, unlike raw petFinish)");
+
+  // Fixed-base dummy rotates with round and passes pointAcceptable.
+  uint8_t d1[32], d2[32], d3[32];
+  check(fow::dummyPointBase(seedA, 5, 0, d1) && fow::dummyPointBase(seedA, 6, 0, d2) &&
+            fow::dummyPointBase(seedA, 5, 1, d3),
+        "dummyPointBase builds");
+  check(fow::pointAcceptable(d1) && fow::pointAcceptable(d2) && fow::pointAcceptable(d3),
+        "fixed-base dummies pass pointAcceptable");
+  check(std::memcmp(d1, d2, 32) != 0 && std::memcmp(d1, d3, 32) != 0,
+        "fixed-base dummies rotate with both round and slot index");
+  pass("point acceptance gate, scalarInvModL, single-ladder petFinishInv, and fixed-base dummies");
+}
+
+struct DchCommitCtx {
+  uint8_t seat;
+  uint16_t round;
+  uint8_t want[32];
+};
+
+bool matchesDchCommit(const uint8_t cand[fow::SIL_BOX_BYTES], void* rawCtx) {
+  const auto* c = static_cast<const DchCommitCtx*>(rawCtx);
+  uint8_t pre[4 + 1 + 2 + fow::SIL_BOX_BYTES];
+  pre[0] = 'D'; pre[1] = 'C'; pre[2] = 'H'; pre[3] = '1';
+  pre[4] = c->seat;
+  pre[5] = static_cast<uint8_t>(c->round);
+  pre[6] = static_cast<uint8_t>(c->round >> 8);
+  std::memcpy(pre + 7, cand, fow::SIL_BOX_BYTES);
+  uint8_t digest[32];
+  fow::sha256(pre, sizeof(pre), digest);
+  return std::memcmp(digest, c->want, 32) == 0;
+}
+
+void testSealedEnvelopeSilentReadAndWireV8Fixture() {
+  // Pinned fixture from Dungeon Channel wire v8 (blob/rules.wasm sha256 79e88e71...):
+  // mapSeed = 0x5EED1234, round = 7.
+  // Observer (seat 0) at spawn 0 = (21, 10) facing West has 23 visible beam tiles;
+  // victim (seat 1) at (18, 7) (Morton 541) lies inside that beam.
+  uint8_t obsMaster0[32], vicMaster0[32], obsSil[32], vicSil[32];
+  for (int i = 0; i < 32; ++i) {
+    obsMaster0[i] = static_cast<uint8_t>(0x10 + i);
+    vicMaster0[i] = static_cast<uint8_t>(0x50 + i);
+  }
+  check(fow::silSeedFromMaster(obsMaster0, obsSil) && fow::silSeedFromMaster(vicMaster0, vicSil),
+        "silSeedFromMaster derives both silSeeds");
+
+  uint8_t wantObsSil[32], wantVicSil[32];
+  hexTo("287233c9d943144909dafe89bda78da53a6a01c17ec5699bdca7dfa000d81df7", wantObsSil, 32);
+  hexTo("3a7f1aaa0fffb090e09dbc593ece946e5c0aeb9d50e2f85450a9edbcb22e8cac", wantVicSil, 32);
+  check(std::memcmp(obsSil, wantObsSil, 32) == 0 && std::memcmp(vicSil, wantVicSil, 32) == 0,
+        "silSeedFromMaster matches Dungeon Channel wire-v8 fixture");
+
+  // Invalid role must be refused.
+  uint8_t tmp[32];
+  check(!fow::silScalar(obsSil, 7, 'N', tmp) && !fow::silScalar(obsSil, 7, 'P', tmp),
+        "silScalar refuses roles other than 'G' and 'H'");
+
+  const uint16_t obsBeam[] = {
+      541, 578, 584, 586, 577, 579, 585, 587, 609, 238, 580, 582,
+      588, 590, 612, 614, 581, 583, 589, 591, 613, 594, 600};
+  const int nBeam = static_cast<int>(sizeof(obsBeam) / sizeof(obsBeam[0]));
+  check(nBeam == 23, "wire-v8 observer beam has 23 tiles");
+
+  uint8_t obsT[fow::SIL_SET_BYTES];
+  check(fow::silBuildSet(obsSil, 7, obsBeam, nBeam, obsT) == fow::SIL_SET_BYTES,
+        "silBuildSet produces 1,024-byte merged sight/lock set T");
+  check(fow::silBuildSet(obsSil, 7, obsBeam, fow::SIL_PAD + 1, obsT) == -1,
+        "silBuildSet refuses count > SIL_PAD (32)");
+
+  uint8_t tDigest[32], wantTDigest[32];
+  fow::sha256(obsT, sizeof(obsT), tDigest);
+  hexTo("6316e72e11e6ad59993040d78bdada01ab196aff4487e5a8e3f88f64fd68bdba", wantTDigest, 32);
+  check(std::memcmp(tDigest, wantTDigest, 32) == 0,
+        "SIL SET T MATCHES DUNGEON CHANNEL WIRE-V8 BLOB BYTE-FOR-BYTE");
+
+  uint8_t vicQ[32], wantVicQ[32];
+  check(fow::silVictimPoint(vicSil, 7, 541, vicQ), "silVictimPoint builds victim Q");
+  hexTo("3c5f9f29c903d6a60431229884da9c3e17d8a05ba376f3188ac84b729230d678", wantVicQ, 32);
+  check(std::memcmp(vicQ, wantVicQ, 32) == 0,
+        "VICTIM Q MATCHES DUNGEON CHANNEL WIRE-V8 BLOB BYTE-FOR-BYTE");
+
+  uint8_t opening[fow::SIL_BOX_BYTES], wantBankHash[32], wantCommit[32];
+  hexTo("12070019487aecb0b49a82968ddf62399c508b", opening, fow::SIL_BOX_BYTES);
+  hexTo("87e44db2e7ed46ee09b7607b5b5b270b5cd74df79e121b0d46aaab2f27ed5a9d", wantBankHash, 32);
+  hexTo("e07e82ba3794cf159582f5ac3889be25e3381ea8c98dd34744fc9315a881cd65", wantCommit, 32);
+
+  uint8_t bank[fow::SIL_BANK_BYTES], bankHash[32];
+  check(fow::silBoxBank(vicSil, 7, obsT, 1, 0, opening, bank) == fow::SIL_BANK_BYTES,
+        "silBoxBank builds 608-byte encrypted opening bank");
+  fow::sha256(bank, sizeof(bank), bankHash);
+  check(std::memcmp(bankHash, wantBankHash, 32) == 0,
+        "608-BYTE BOX BANK MATCHES DUNGEON CHANNEL WIRE-V8 BLOB BYTE-FOR-BYTE");
+
+  // Observer silently opens the victim's opening with ONE ladder and checks the commitment.
+  uint8_t pad[fow::SIL_BOX_BYTES], recovered[fow::SIL_BOX_BYTES] = {0};
+  check(fow::silObserverPad(obsSil, 7, vicQ, 1, 0, pad),
+        "silObserverPad derives single 19-byte opening key");
+  DchCommitCtx ctx{1, 7, {}};
+  std::memcpy(ctx.want, wantCommit, 32);
+  check(fow::silOpenBank(pad, bank, matchesDchCommit, &ctx, recovered) == 1 &&
+            std::memcmp(recovered, opening, fow::SIL_BOX_BYTES) == 0,
+        "OBSERVER SILENTLY RECOVERS VICTIM'S EXACT 19-BYTE OPENING");
+
+  // Out-of-beam victim (element 999 not in obsBeam): observer's key opens nothing.
+  uint8_t outQ[32], outPad[fow::SIL_BOX_BYTES], outRec[fow::SIL_BOX_BYTES] = {0};
+  check(fow::silVictimPoint(vicSil, 7, 999, outQ) &&
+            fow::silObserverPad(obsSil, 7, outQ, 1, 0, outPad),
+        "out-of-beam victim Q and observer pad build");
+  check(fow::silOpenBank(outPad, bank, matchesDchCommit, &ctx, outRec) == 0,
+        "out-of-beam observer recovers nothing from the 608-byte bank");
+
+  // Domain binding: wrong observer ID or wrong round yields a different pad and opens nothing.
+  uint8_t wrongObsPad[fow::SIL_BOX_BYTES], wrongRoundPad[fow::SIL_BOX_BYTES];
+  check(fow::silObserverPad(obsSil, 7, vicQ, 1, 2, wrongObsPad) &&
+            fow::silObserverPad(obsSil, 8, vicQ, 1, 0, wrongRoundPad),
+        "mismatched observer/round pads build");
+  check(fow::silOpenBank(wrongObsPad, bank, matchesDchCommit, &ctx, outRec) == 0 &&
+            fow::silOpenBank(wrongRoundPad, bank, matchesDchCommit, &ctx, outRec) == 0,
+        "bank is bound to (victim, observer, round) and fails to open under wrong seat or round");
+
+  // Point-gate refusal: forged zero in observerT or victimQ is rejected.
+  uint8_t badT[fow::SIL_SET_BYTES];
+  std::memcpy(badT, obsT, sizeof(badT));
+  std::memset(badT + 5 * 32, 0, 32);
+  check(fow::silBoxBank(vicSil, 7, badT, 1, 0, opening, bank) == -1,
+        "silBoxBank refuses an observerT containing a forged zero point");
+  const uint8_t zeroQ[32] = {0};
+  check(!fow::silObserverPad(obsSil, 7, zeroQ, 1, 0, pad),
+        "silObserverPad refuses a forged zero victimQ");
+
+  // Boundary cases, null arguments, callback scan count / first-match / unchanged miss output,
+  // and overlapping input/output buffers.
+  {
+    uint8_t emptyT[fow::SIL_SET_BYTES], fullT[fow::SIL_SET_BYTES];
+    uint16_t fullElems[fow::SIL_PAD];
+    for (int i = 0; i < fow::SIL_PAD; ++i) fullElems[i] = static_cast<uint16_t>(100 + i);
+    check(fow::silBuildSet(obsSil, 0, nullptr, 0, emptyT) == fow::SIL_SET_BYTES &&
+              fow::silBuildSet(obsSil, 65535, fullElems, fow::SIL_PAD, fullT) == fow::SIL_SET_BYTES,
+          "silBuildSet accepts empty (count=0, null elements) and full (count=32) at rounds 0 & 65535");
+    check(fow::silBuildSet(obsSil, 7, obsBeam, -1, emptyT) == -1 &&
+              fow::silBuildSet(obsSil, 7, nullptr, 1, emptyT) == -1 &&
+              fow::silBuildSet(nullptr, 7, obsBeam, 1, emptyT) == -1 &&
+              fow::silBuildSet(obsSil, 7, obsBeam, 1, nullptr) == -1,
+          "silBuildSet refuses negative count, missing elements, and null pointers");
+    // Round 0 and 65535 end-to-end silent read.
+    for (uint16_t rBound : {uint16_t(0), uint16_t(65535)}) {
+      uint8_t tB[fow::SIL_SET_BYTES], qB[32], bkB[fow::SIL_BANK_BYTES], pB[fow::SIL_BOX_BYTES];
+      check(fow::silBuildSet(obsSil, rBound, fullElems, fow::SIL_PAD, tB) == fow::SIL_SET_BYTES &&
+                fow::silVictimPoint(vicSil, rBound, fullElems[17], qB) &&
+                fow::silBoxBank(vicSil, rBound, tB, 1, 0, opening, bkB) == fow::SIL_BANK_BYTES &&
+                fow::silObserverPad(obsSil, rBound, qB, 1, 0, pB),
+            "silent read builds cleanly at round boundaries 0 and 65535");
+      struct EqCtx { const uint8_t* want; int calls; };
+      EqCtx ec{opening, 0};
+      auto eqMatch = [](const uint8_t cand[fow::SIL_BOX_BYTES], void* p) -> bool {
+        auto* e = static_cast<EqCtx*>(p);
+        ++e->calls;
+        return std::memcmp(cand, e->want, fow::SIL_BOX_BYTES) == 0;
+      };
+      uint8_t recB[fow::SIL_BOX_BYTES] = {0};
+      check(fow::silOpenBank(pB, bkB, eqMatch, &ec, recB) == 1 && ec.calls == fow::SIL_PAD &&
+                std::memcmp(recB, opening, fow::SIL_BOX_BYTES) == 0,
+            "silOpenBank invokes callback exactly SIL_PAD (32) times and recovers opening");
+    }
+    // Null ctx with stateless callback, unchanged outOpening on miss, and first-match selection.
+    uint8_t sentinel[fow::SIL_BOX_BYTES];
+    std::memset(sentinel, 0xCC, sizeof sentinel);
+    auto neverMatch = [](const uint8_t[fow::SIL_BOX_BYTES], void*) -> bool { return false; };
+    check(fow::silOpenBank(pad, bank, neverMatch, nullptr, sentinel) == 0,
+          "silOpenBank accepts null ctx and returns 0 on miss");
+    int untouched = 1;
+    for (int i = 0; i < fow::SIL_BOX_BYTES; ++i) if (sentinel[i] != 0xCC) untouched = 0;
+    check(untouched == 1, "silOpenBank leaves outOpening untouched on miss");
+    check(fow::silOpenBank(nullptr, bank, neverMatch, nullptr, sentinel) == -1 &&
+              fow::silOpenBank(pad, nullptr, neverMatch, nullptr, sentinel) == -1 &&
+              fow::silOpenBank(pad, bank, nullptr, nullptr, sentinel) == -1 &&
+              fow::silOpenBank(pad, bank, neverMatch, nullptr, nullptr) == -1,
+          "silOpenBank refuses null pad, bank, matches, or outOpening");
+    {
+      uint8_t twoBank[fow::SIL_BANK_BYTES] = {0};
+      uint8_t zeroPad[fow::SIL_BOX_BYTES] = {0};
+      twoBank[3 * fow::SIL_BOX_BYTES] = 0xAA;
+      twoBank[9 * fow::SIL_BOX_BYTES] = 0xBB;
+      auto nonzeroFirst = [](const uint8_t c[fow::SIL_BOX_BYTES], void*) -> bool {
+        return c[0] != 0;
+      };
+      uint8_t pick[fow::SIL_BOX_BYTES] = {0};
+      check(fow::silOpenBank(zeroPad, twoBank, nonzeroFirst, nullptr, pick) == 1 && pick[0] == 0xAA,
+            "silOpenBank selects the first matching slot when multiple slots match");
+    }
+    // Overlapping input/output buffers: staging prevents corruption.
+    uint8_t aliasT[fow::SIL_SET_BYTES];
+    std::memcpy(aliasT, obsSil, 32);
+    check(fow::silBuildSet(aliasT, 7, obsBeam, nBeam, aliasT) == fow::SIL_SET_BYTES &&
+              std::memcmp(aliasT, obsT, fow::SIL_SET_BYTES) == 0,
+          "silBuildSet tolerates silSeed == outT aliasing safely");
+    uint8_t aliasBank[fow::SIL_BANK_BYTES];
+    std::memcpy(aliasBank, opening, fow::SIL_BOX_BYTES);
+    uint8_t cleanBank[fow::SIL_BANK_BYTES];
+    check(fow::silBoxBank(vicSil, 7, obsT, 1, 0, opening, cleanBank) == fow::SIL_BANK_BYTES &&
+              fow::silBoxBank(vicSil, 7, obsT, 1, 0, aliasBank, aliasBank) == fow::SIL_BANK_BYTES &&
+              std::memcmp(aliasBank, cleanBank, fow::SIL_BANK_BYTES) == 0,
+          "silBoxBank tolerates opening == outBank aliasing safely");
+  }
+
+  pass("sealed-envelope silent read and Dungeon Channel wire-v8 fixture");
 }
 
 void testTheBitIsRight() {
@@ -378,10 +710,12 @@ int main() {
   std::printf("=== the blinded sighting test ===\n");
   testRfc7748Vectors();
   testHashToCurveLandsInThePrimeOrderSubgroup();
+  testPointAcceptanceGateAndInverseFinishing();
   testTheBitIsRight();
   testDirectedResultsAndInputBoundaries();
   testTheCommitmentIsAMerkleRoot();
   testHistoricalDungeonchannelVector();
+  testSealedEnvelopeSilentReadAndWireV8Fixture();
   std::printf("\n%d checks, %d failures\n", g_checks, g_failures);
   if (g_failures) { std::printf("FAILED\n"); return 1; }
   std::printf("OK\n");

@@ -332,12 +332,152 @@ void elligator2(uint8_t outX[32], const uint8_t in[32]) {
 const uint8_t COFACTOR_8[32] = {8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                                 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 
+const uint8_t BASE_G[32] = {9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+
+// p = 2^255 - 19, little-endian (for raw byte canonicality checks before feFromBytes).
+const uint8_t FIELD_P_LE[32] = {
+    0xED, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F};
+
+// The five canonical x-coordinates below p whose point order divides 8 on Curve25519
+// or its quadratic twist (0, 1, 32560625..., 39382357..., p - 1).
+constexpr int SMALL_ORDER_COUNT = 5;
+const uint8_t SMALL_ORDER_X[SMALL_ORDER_COUNT][32] = {
+    {0x00},
+    {0x01},
+    {0xE0, 0xEB, 0x7A, 0x7C, 0x3B, 0x41, 0xB8, 0xAE, 0x16, 0x56, 0xE3,
+     0xFA, 0xF1, 0x9F, 0xC4, 0x6A, 0xDA, 0x09, 0x8D, 0xEB, 0x9C, 0x32,
+     0xB1, 0xFD, 0x86, 0x62, 0x05, 0x16, 0x5F, 0x49, 0xB8, 0x00},
+    {0x5F, 0x9C, 0x95, 0xBC, 0xA3, 0x50, 0x8C, 0x24, 0xB1, 0xD0, 0xB1,
+     0x55, 0x9C, 0x83, 0xEF, 0x5B, 0x04, 0x44, 0x5C, 0xC4, 0x58, 0x1C,
+     0x8E, 0x86, 0xD8, 0x22, 0x4E, 0xDD, 0xD0, 0x9F, 0x11, 0x57},
+    {0xEC, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+     0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+     0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F},
+};
+
+bool isCanonicalLE(const uint8_t x[32]) {
+  for (int i = 31; i >= 0; --i) {
+    if (x[i] < FIELD_P_LE[i]) return true;
+    if (x[i] > FIELD_P_LE[i]) return false;
+  }
+  return false;  // x == p
+}
+
+// Scalar arithmetic mod L = 2^252 + 27742317777372353535851937790883648493
+// (CIOS Montgomery multiplication, R = 2^256, 8 x uint32_t little-endian).
+constexpr uint32_t SC_L[8] = {
+    0x5cf5d3edu, 0x5812631au, 0xa2f79cd6u, 0x14def9deu,
+    0x00000000u, 0x00000000u, 0x00000000u, 0x10000000u};
+constexpr uint32_t SC_R1[8] = {
+    0x8d98951du, 0xd6ec3174u, 0x737dcf70u, 0xc6ef5bf4u,
+    0xfffffffeu, 0xffffffffu, 0xffffffffu, 0x0fffffffu};
+constexpr uint32_t SC_R2[8] = {
+    0x449c0f01u, 0xa40611e3u, 0x68859347u, 0xd00e1ba7u,
+    0x17f5be65u, 0xceec73d2u, 0x7c309a3du, 0x0399411bu};
+constexpr uint32_t SC_LINV = 0x12547e1bu;  // -L[0]^-1 mod 2^32
+
+void scLoad(const uint8_t in[32], uint32_t out[8]) {
+  for (int i = 0; i < 8; ++i) {
+    out[i] = static_cast<uint32_t>(in[4 * i]) |
+             (static_cast<uint32_t>(in[4 * i + 1]) << 8) |
+             (static_cast<uint32_t>(in[4 * i + 2]) << 16) |
+             (static_cast<uint32_t>(in[4 * i + 3]) << 24);
+  }
+}
+
+void scStore(const uint32_t in[8], uint8_t out[32]) {
+  for (int i = 0; i < 8; ++i) {
+    out[4 * i]     = static_cast<uint8_t>(in[i]);
+    out[4 * i + 1] = static_cast<uint8_t>(in[i] >> 8);
+    out[4 * i + 2] = static_cast<uint8_t>(in[i] >> 16);
+    out[4 * i + 3] = static_cast<uint8_t>(in[i] >> 24);
+  }
+}
+
+bool scInRange(const uint32_t a[8]) {
+  uint32_t nonzero = 0;
+  for (int i = 0; i < 8; ++i) nonzero |= a[i];
+  if (nonzero == 0) return false;
+  for (int i = 7; i >= 0; --i) {
+    if (a[i] < SC_L[i]) return true;
+    if (a[i] > SC_L[i]) return false;
+  }
+  return false;  // a == L
+}
+
+void scMontMul(uint32_t out[8], const uint32_t a[8], const uint32_t b[8]) {
+  uint32_t t[10] = {0};
+  for (int i = 0; i < 8; ++i) {
+    uint64_t c = 0;
+    const uint64_t ai = a[i];
+    for (int j = 0; j < 8; ++j) {
+      const uint64_t s = static_cast<uint64_t>(t[j]) + ai * b[j] + c;
+      t[j] = static_cast<uint32_t>(s);
+      c = s >> 32;
+    }
+    uint64_t s = static_cast<uint64_t>(t[8]) + c;
+    t[8] = static_cast<uint32_t>(s);
+    t[9] = static_cast<uint32_t>(s >> 32);
+
+    const uint32_t m = t[0] * SC_LINV;
+    c = (static_cast<uint64_t>(t[0]) + static_cast<uint64_t>(m) * SC_L[0]) >> 32;
+    for (int j = 1; j < 8; ++j) {
+      s = static_cast<uint64_t>(t[j]) + static_cast<uint64_t>(m) * SC_L[j] + c;
+      t[j - 1] = static_cast<uint32_t>(s);
+      c = s >> 32;
+    }
+    s = static_cast<uint64_t>(t[8]) + c;
+    t[7] = static_cast<uint32_t>(s);
+    t[8] = t[9] + static_cast<uint32_t>(s >> 32);
+  }
+  uint32_t d[8];
+  uint64_t borrow = 0;
+  for (int i = 0; i < 8; ++i) {
+    const uint64_t s = static_cast<uint64_t>(t[i]) - SC_L[i] - borrow;
+    d[i] = static_cast<uint32_t>(s);
+    borrow = (s >> 63) & 1u;
+  }
+  const uint32_t t8nz = (t[8] | (0u - t[8])) >> 31;
+  const uint32_t ge = t8nz | (static_cast<uint32_t>(borrow) ^ 1u);
+  const uint32_t mask = 0u - ge;
+  for (int i = 0; i < 8; ++i) out[i] = (d[i] & mask) | (t[i] & ~mask);
+}
+
+void mask252(uint8_t s[32]) {
+  s[31] &= 0x0F;
+  uint8_t acc = 0;
+  for (int i = 0; i < 32; ++i) acc |= s[i];
+  if (acc == 0) s[0] = 1;
+}
+
+void le16(uint8_t out[2], uint16_t v) {
+  out[0] = static_cast<uint8_t>(v);
+  out[1] = static_cast<uint8_t>(v >> 8);
+}
+
 int cmp32(const uint8_t* a, const uint8_t* b) {
   for (int i = 0; i < 32; ++i) {
     if (a[i] < b[i]) return -1;
     if (a[i] > b[i]) return 1;
   }
   return 0;
+}
+
+void sortPoints(uint8_t* entries, int n) {
+  for (int i = 1; i < n; ++i) {
+    uint8_t key[PET_POINT_BYTES];
+    std::memcpy(key, entries + i * PET_POINT_BYTES, PET_POINT_BYTES);
+    int j = i - 1;
+    while (j >= 0 && cmp32(entries + j * PET_POINT_BYTES, key) > 0) {
+      std::memcpy(entries + (j + 1) * PET_POINT_BYTES, entries + j * PET_POINT_BYTES,
+                  PET_POINT_BYTES);
+      --j;
+    }
+    std::memcpy(entries + (j + 1) * PET_POINT_BYTES, key, PET_POINT_BYTES);
+  }
 }
 
 void le32(uint8_t out[4], uint32_t v) {
@@ -365,6 +505,52 @@ void hashToPoint(const uint8_t* msg, uint32_t len, uint8_t out[32]) {
   uint8_t x[32];
   elligator2(x, h);
   ladder(out, COFACTOR_8, x);
+}
+
+bool pointAcceptable(const uint8_t x[32]) {
+  if (!x) return false;
+  if (!isCanonicalLE(x)) return false;
+  for (int k = 0; k < SMALL_ORDER_COUNT; ++k)
+    if (std::memcmp(x, SMALL_ORDER_X[k], 32) == 0) return false;
+  return true;
+}
+
+bool scalarInvModL(const uint8_t scalar[32], uint8_t out[32]) {
+  if (!scalar || !out) return false;
+  uint32_t a[8];
+  scLoad(scalar, a);
+  if (!scInRange(a)) return false;
+  static constexpr uint32_t ONE[8] = {1u, 0, 0, 0, 0, 0, 0, 0};
+  uint32_t base[8], res[8], tmp[8];
+  scMontMul(base, a, SC_R2);
+  for (int i = 0; i < 8; ++i) res[i] = SC_R1[i];
+  for (int bit = 252; bit >= 0; --bit) {
+    scMontMul(res, res, res);
+    uint32_t w = SC_L[bit >> 5];
+    if ((bit >> 5) == 0) w -= 2u;  // L - 2
+    const uint32_t b = (w >> (bit & 31)) & 1u;
+    scMontMul(tmp, res, base);
+    const uint32_t mask = 0u - b;
+    for (int i = 0; i < 8; ++i) res[i] = (tmp[i] & mask) | (res[i] & ~mask);
+  }
+  scMontMul(tmp, res, ONE);
+  scStore(tmp, out);
+  return true;
+}
+
+bool dummyPointBase(const uint8_t seed[HASH_BYTES], uint16_t round, uint16_t index,
+                    uint8_t out[32]) {
+  if (!seed || !out) return false;
+  uint8_t buf[4 + HASH_BYTES + 4 + 2];
+  buf[0] = 'D'; buf[1] = 'C'; buf[2] = 'H'; buf[3] = 'D';
+  std::memcpy(buf + 4, seed, HASH_BYTES);
+  le32(buf + 4 + HASH_BYTES, round);
+  le16(buf + 4 + HASH_BYTES + 4, index);
+  uint8_t s[32];
+  sha256(buf, sizeof(buf), s);
+  mask252(s);
+  ladder(out, s, BASE_G);
+  return true;
 }
 
 void petScalar(const uint8_t seed[HASH_BYTES], uint16_t round, uint8_t out[32]) {
@@ -484,6 +670,24 @@ int petFinish(const uint8_t seed[HASH_BYTES], uint16_t round,
   return hit;
 }
 
+int petFinishInv(const uint8_t seed[HASH_BYTES], uint16_t round,
+                 const uint8_t* theirS, const uint8_t theirR[32]) {
+  if (!seed || !theirS || !theirR) return -1;
+  if (!pointAcceptable(theirR)) return 0;
+  uint8_t alpha[32], alphaInv[32], cand[32];
+  petScalar(seed, round, alpha);
+  if (!scalarInvModL(alpha, alphaInv)) return -1;
+  ladder(cand, alphaInv, theirR);
+  int hit = 0;
+  for (int i = 0; i < PET_PAD; ++i) {
+    const uint8_t* entry = theirS + i * PET_POINT_BYTES;
+    uint32_t diff = 0;
+    for (int b = 0; b < 32; ++b) diff |= static_cast<uint32_t>(entry[b] ^ cand[b]);
+    hit |= static_cast<int>((diff - 1u) >> 31);
+  }
+  return hit;
+}
+
 namespace {
 
 const uint8_t TAG_PETFLIGHT[4] = {'D', 'C', 'H', 'V'};
@@ -590,4 +794,140 @@ int petMerkleVerify(int leafIndex, const uint8_t leaf[32], const uint8_t* path,
   return cmp32(acc, root) == 0 ? 1 : 0;
 }
 
-}  // namespace fow
+// ---------------------------------------------------------------------------
+// Sealed-envelope silent sight read (Dungeon Channel wire v7/v8 form)
+// ---------------------------------------------------------------------------
+
+bool silSeedFromMaster(const uint8_t master0[HASH_BYTES], uint8_t out[HASH_BYTES]) {
+  if (!master0 || !out) return false;
+  uint8_t buf[4 + HASH_BYTES];
+  buf[0] = 'D'; buf[1] = 'C'; buf[2] = 'H'; buf[3] = 'Y';
+  std::memcpy(buf + 4, master0, HASH_BYTES);
+  sha256(buf, sizeof(buf), out);
+  return true;
+}
+
+bool silScalar(const uint8_t silSeed[HASH_BYTES], uint32_t round, char role,
+               uint8_t out[32]) {
+  if (!silSeed || !out) return false;
+  if (role != 'G' && role != 'H') return false;
+  uint8_t buf[4 + HASH_BYTES + 4];
+  buf[0] = 'D'; buf[1] = 'C'; buf[2] = 'H'; buf[3] = static_cast<uint8_t>(role);
+  std::memcpy(buf + 4, silSeed, HASH_BYTES);
+  le32(buf + 4 + HASH_BYTES, round);
+  sha256(buf, sizeof(buf), out);
+  mask252(out);
+  return true;
+}
+
+int silBuildSet(const uint8_t silSeed[HASH_BYTES], uint16_t round,
+                const uint16_t* elements, int count, uint8_t* outT) {
+  if (!silSeed || !outT) return -1;
+  if (count < 0 || count > SIL_PAD) return -1;
+  if (count > 0 && !elements) return -1;
+  uint8_t seedCopy[HASH_BYTES];
+  std::memcpy(seedCopy, silSeed, HASH_BYTES);
+  uint8_t delta[32];
+  if (!silScalar(seedCopy, static_cast<uint32_t>(round), 'H', delta)) return -1;
+  uint8_t tmp[SIL_SET_BYTES];
+  for (int i = 0; i < SIL_PAD; ++i) {
+    uint8_t* dst = tmp + i * PET_POINT_BYTES;
+    if (i < count) {
+      uint8_t p[32];
+      elementPoint(elements[i], p);
+      ladder(dst, delta, p);
+    } else {
+      dummyPointBase(seedCopy, round, static_cast<uint16_t>(i), dst);
+    }
+  }
+  sortPoints(tmp, SIL_PAD);
+  std::memcpy(outT, tmp, SIL_SET_BYTES);
+  return SIL_SET_BYTES;
+}
+
+bool silVictimPoint(const uint8_t silSeed[HASH_BYTES], uint16_t round,
+                    uint16_t ownElement, uint8_t outQ[32]) {
+  if (!silSeed || !outQ) return false;
+  uint8_t rho[32], p[32];
+  if (!silScalar(silSeed, static_cast<uint32_t>(round), 'G', rho)) return false;
+  elementPoint(ownElement, p);
+  ladder(outQ, rho, p);
+  return true;
+}
+
+bool silBoxPad(const uint8_t sharedX[32], uint8_t victim, uint8_t observer,
+               uint16_t round, uint8_t out[SIL_BOX_BYTES]) {
+  if (!sharedX || !out) return false;
+  uint8_t buf[4 + 32 + 1 + 1 + 2];
+  buf[0] = 'D'; buf[1] = 'C'; buf[2] = 'H'; buf[3] = 'K';
+  std::memcpy(buf + 4, sharedX, 32);
+  buf[4 + 32] = victim;
+  buf[4 + 32 + 1] = observer;
+  le16(buf + 4 + 32 + 2, round);
+  uint8_t digest[HASH_BYTES];
+  sha256(buf, sizeof(buf), digest);
+  std::memcpy(out, digest, SIL_BOX_BYTES);
+  return true;
+}
+
+int silBoxBank(const uint8_t silSeed[HASH_BYTES], uint16_t round,
+               const uint8_t* observerT, uint8_t victim, uint8_t observer,
+               const uint8_t opening[SIL_BOX_BYTES], uint8_t* outBank) {
+  if (!silSeed || !observerT || !opening || !outBank) return -1;
+  for (int k = 0; k < SIL_PAD; ++k) {
+    if (!pointAcceptable(observerT + k * PET_POINT_BYTES)) return -1;
+  }
+  uint8_t openCopy[SIL_BOX_BYTES];
+  std::memcpy(openCopy, opening, SIL_BOX_BYTES);
+  uint8_t rho[32];
+  if (!silScalar(silSeed, static_cast<uint32_t>(round), 'G', rho)) return -1;
+  uint8_t tmp[SIL_BANK_BYTES];
+  for (int k = 0; k < SIL_PAD; ++k) {
+    uint8_t xk[32], pad[SIL_BOX_BYTES];
+    ladder(xk, rho, observerT + k * PET_POINT_BYTES);
+    silBoxPad(xk, victim, observer, round, pad);
+    uint8_t* box = tmp + k * SIL_BOX_BYTES;
+    for (int i = 0; i < SIL_BOX_BYTES; ++i)
+      box[i] = static_cast<uint8_t>(openCopy[i] ^ pad[i]);
+  }
+  std::memcpy(outBank, tmp, SIL_BANK_BYTES);
+  return SIL_BANK_BYTES;
+}
+
+bool silObserverPad(const uint8_t silSeed[HASH_BYTES], uint16_t round,
+                    const uint8_t victimQ[32], uint8_t victim, uint8_t observer,
+                    uint8_t outPad[SIL_BOX_BYTES]) {
+  if (!silSeed || !victimQ || !outPad) return false;
+  if (!pointAcceptable(victimQ)) return false;
+  uint8_t delta[32], x[32];
+  if (!silScalar(silSeed, static_cast<uint32_t>(round), 'H', delta)) return false;
+  ladder(x, delta, victimQ);
+  return silBoxPad(x, victim, observer, round, outPad);
+}
+
+int silOpenBank(const uint8_t pad[SIL_BOX_BYTES], const uint8_t* bank,
+                bool (*matches)(const uint8_t candidate[SIL_BOX_BYTES], void* ctx),
+                void* ctx, uint8_t outOpening[SIL_BOX_BYTES]) {
+  if (!pad || !bank || !matches || !outOpening) return -1;
+  uint8_t padCopy[SIL_BOX_BYTES];
+  std::memcpy(padCopy, pad, SIL_BOX_BYTES);
+  uint8_t found[SIL_BOX_BYTES] = {0};
+  uint32_t hit = 0;
+  for (int k = 0; k < SIL_PAD; ++k) {
+    uint8_t guess[SIL_BOX_BYTES];
+    const uint8_t* box = bank + k * SIL_BOX_BYTES;
+    for (int b = 0; b < SIL_BOX_BYTES; ++b)
+      guess[b] = static_cast<uint8_t>(box[b] ^ padCopy[b]);
+    const uint32_t same = matches(guess, ctx) ? 1u : 0u;
+    const uint32_t first = same & (hit ^ 1u);
+    const uint8_t mask = static_cast<uint8_t>(0u - first);
+    for (int b = 0; b < SIL_BOX_BYTES; ++b)
+      found[b] = static_cast<uint8_t>((guess[b] & mask) | (found[b] & ~mask));
+    hit |= same;
+  }
+  if (!hit) return 0;
+  std::memcpy(outOpening, found, SIL_BOX_BYTES);
+  return 1;
+}
+
+} // namespace fow

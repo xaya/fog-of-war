@@ -10,29 +10,35 @@
 \newcommand{\enc}{\mathrm{enc}}
 
 \title{Fog of War without Zero-Knowledge Proofs:\\
-A Blinded Sighting Test for Trustless Game Channels}
+Blinded Sighting and Sealed-Envelope Reads for Trustless Game Channels}
 \author{Andrew Colosimo \quad Roy Crombleholme \quad Andrew Gore\\[3pt]
 Konstantin Gorskov \quad Daniel Kraft\\[6pt]
 \normalsize Xaya Developers}
-\date{September 14, 2026}
+\date{December 29, 2026}
 
 \begin{document}
 \maketitle
 
 \begin{abstract}
 A game channel must let players discover encounters without distributing all
-hidden positions. We describe a deterministic instantiation of classical
-Diffie--Hellman private membership testing and its use with signed transcripts,
-epoch disclosures and bounded dispute checks. The standalone implementation
-computes one directed membership result per party when both follow the
-protocol. We prove conditional correctness, specify its byte format, and test
-the C++ implementation against an independent BigInt implementation. Privacy
-against active deviations is a separate question: fabricated queries can reveal
-information before an audit, and later punishment cannot undo that disclosure.
-The contribution is an implementation and integration case study, not a new
-PSI primitive or a proof of malicious security. We distinguish this reference
-exchange from Dungeon Channel's newer sealed-envelope sight delivery and
-identify the remaining proof and measurement requirements.
+hidden positions. We describe two deterministic Curve25519 constructions and
+their use with signed transcripts, epoch disclosures, and bounded dispute
+checks: a two-flight Diffie--Hellman private membership test (with a
+single-ladder inverse-scalar finishing optimization) and a sealed-envelope
+silent sight read that removes target notification and sight-query responses
+entirely. We prove conditional honest correctness for both constructions,
+specify their exact byte formats and wire point-acceptance gate, and verify
+the standalone C++17 reference against an independent BigInt implementation
+over both the historical August~2026 fixture and a pinned December~2026
+Dungeon Channel wire-version-8 fixture. Privacy against active deviations is
+a separate question: fabricated inputs can reveal information before an audit,
+and later punishment cannot undo that disclosure. The contribution is an
+implementation and game-channel integration case study, not a new PSI
+primitive or a proof of malicious security. We document how Dungeon Channel's
+pinned wire-version-8 implementation combines sealed-envelope sight, an
+audited hearing ball, compact per-seat payloads, and five-arm settlement
+adjudication, and report pinned Wasmtime whole-call fuel measurements under
+the Arcade platform's metered budget.
 \end{abstract}
 
 \section{Scope and contribution}
@@ -41,87 +47,113 @@ identify the remaining proof and measurement requirements.
 A commitment to a hidden position does not itself tell another player whether
 that position is visible. Sending every position defeats fog of war; withholding
 all of them prevents encounters. Private membership testing supplies an
-intermediate operation: a client learns whether its position belongs to another
-player's visible set. Commitments, signatures and an eventual reveal can then
-support checks against game rules. Salted hash commitments provide
-\emph{computational} hiding under appropriate assumptions and secret entropy,
-not perfect hiding.
+intermediate operation: a client learns whether a position belongs to another
+player's visible set. Commitments, signatures, and an eventual reveal can then
+support deterministic checks against game rules. Salted hash commitments
+provide \emph{computational} hiding under appropriate assumptions and secret
+entropy, not perfect hiding.
 
-This paper specifies the sight-only exchange of the reference
+This paper specifies two standalone cryptographic layers in the reference
 library~\cite{fowrepo}, implemented in \texttt{include/fow.hpp} and
-\texttt{src/fow.cpp}. The library
-accepts element codes and sets; it does not implement a map, signed channel,
-wallet, seed lifecycle, hearing block or game referee. Its frozen fixture is
-the output of Dungeon Channel revision \texttt{1ad3b7f} of 2026-08-01
-14:54~UTC, a revision the retained history of~\cite{dchrepo} no longer
-contains: the omnidirectional radius-6 line-of-sight set of spawn~0 on map
-seed \texttt{0x5EED1234}, computed before the game applied a facing beam
-(Appendix~\ref{app:fixture}). It is not a claim of byte compatibility with
-the current game's complete wire format (\S\ref{sec:verification}).
+\texttt{src/fow.cpp}:
+\begin{enumerate}
+  \item \emph{The two-flight blinded membership exchange} (\S\ref{sec:protocol}),
+    preserving the original sight-only instrument extracted from Dungeon Channel
+    revision \texttt{1ad3b7f} (2026-08-01 14:54~UTC, an omnidirectional
+    radius-6 line-of-sight set prior to the facing beam; Appendix~\ref{app:fixture}),
+    together with the single-ladder $\alpha^{-1}\bmod\ell$ finishing
+    optimization.
+  \item \emph{The sealed-envelope silent sight read and wire point-acceptance
+    gate} (\S\ref{sec:silent}), matching the wire-version-7/8 form of Dungeon
+    Channel's sight exchange (\S\ref{sec:verification},
+    Appendix~\ref{app:v8fixture}), where an observer publishes a merged
+    32-point sight-and-lock set $T$ with fixed-base pad dummies and silently
+    decrypts an in-beam peer's 19-byte commitment opening from a 608-byte bank
+    without sending any reply.
+\end{enumerate}
+The library accepts element codes, sets, and 19-byte opening payloads; it does
+not implement a map, signed channel, wallet, seed lifecycle, hearing block,
+Dungeon Channel's $T,Q,N$ Merkle tree, or game referee.
 
 The contribution is the concrete combination of deterministic per-round
-blinding, rotating padding, signed transcript commitments, and game-specific
-checks over disclosed epochs. Each ingredient, and the combination itself in
-outline, has precedent (\S\ref{sec:prior}); what is specific here is the
-per-round transcript format with seed-derived, rotating padding, its
-implementation and its tests. In particular, neither PSI-based fog of war nor
-detecting cheating after execution is new. We make no claim to be the first such game or
-to introduce a new cryptographic security model. The reproducible artifact and
-its explicit integration constraints are the basis for assessing the narrower
-engineering contribution.
+blinding, round-rotating padding (both Elligator~2 and fixed-base),
+sealed-envelope silent reads checked against standing hash commitments,
+wire-level point-acceptance checks, signed transcript commitments, and bounded
+game adjudication over disclosed epochs. Each cryptographic ingredient, and
+the combination in outline, has precedent (\S\ref{sec:prior}). Neither
+PSI-based fog of war nor post-hoc cheat detection is new, and we make no claim
+to be the first such game or to introduce a new cryptographic security model.
+The reproducible artifact, its pinned vectors, and its explicit integration
+limits are the basis for assessing this engineering contribution.
 
-\section{The reference exchange}
+\section{The two-flight reference exchange}
 \label{sec:protocol}
 
 \paragraph{Inputs and outputs.}
 Party $A$ has a secret element $a$ and a set $V_A$; $B$ has $b$ and $V_B$.
 The intended outputs are $[a\in V_B]$ to $A$ and $[b\in V_A]$ to $B$.
-These results need not agree. For example, a directional sight cone can contain
-an opponent whose own cone points away. Agreement follows only when the
-relation is symmetric. The test does not reveal an element's plaintext value
-as part of its output, but that is not by itself a privacy theorem.
+Symmetry of the underlying relation guarantees agreement between the two
+results; an asymmetric relation (such as a directional sight cone) produces
+two directed results that need not agree. The test does not reveal an
+element's plaintext value as part of its output, which is not by itself a
+privacy theorem.
 
 For a grid game one can define
 \[
- V(w,f)=\{t:d(w,t)\leq\rho,\ \operatorname{los}(w,t),\
+ V(w,f)=\{t:d(w,t)\leq R_{\mathrm{vis}},\ \operatorname{los}(w,t),\
                  \operatorname{beam}_f(w,t)\},
 \]
-where $d$ is walkable path distance and $f$ is a committed facing. For a
-four-connected grid, the path-radius ball is contained in an $\ell_1$ ball of
-size $1+2\rho(\rho+1)$. At $\rho=6$ this is 85, so a pad of 128 accommodates
-any such visible set, independently of the map. This is a bound, not a
-measurement of a particular generator.
+where $d$ is walkable orthogonal path distance and $f$ is a committed facing.
+On a four-connected grid, the path-radius ball is contained in an $\ell_1$ ball
+of size $1+2R_{\mathrm{vis}}(R_{\mathrm{vis}}+1)$. At $R_{\mathrm{vis}}=6$
+this is 85 (accommodated by $N=128$ omnidirectionally), while restricting to a
+forward quadrant with diagonals ($\operatorname{beam}_f$) reduces the bound to
+25 tiles (accommodated by $N_{\mathrm{sil}}=32$, \S\ref{sec:silent}). At
+radius 7 (Dungeon Channel's hearing ball, \S\ref{sec:verification}), the exact
+$\ell_1$ bound is $1+2\cdot 7\cdot 8=113$. These are map-independent geometric
+bounds.
 
 \paragraph{Group and encoding.}
 The implementation uses Curve25519 Montgomery $u$-coordinates over
 $p=2^{255}-19$, encoded in 32 little-endian bytes. The prime subgroup order is
-$\ell=2^{252}+27742317777372353535851937790883648493$. Its ladder takes the supplied scalar without X25519
-clamping. Hash-to-point is SHA-256 followed by the x-only Elligator~2 map and
-multiplication by 8. Three conventions are load-bearing for byte
-reproduction. The digest is read as a little-endian integer with bit 255
-cleared and is not reduced modulo $p$; the nineteen values in $[p,2^{255})$
-act modulo $p$. The map is RFC~9380 Appendix~F.3 with $Z=2$:
-$x_1=-A/(1+2u^2)$ is taken when $x_1^3+Ax_1^2+x_1$ is a square in
-$\mathbb{F}_p$, otherwise $x_2=-x_1-A$; for $u\neq 0$ exactly one candidate
-is a square. The result is multiplied by 8 with the unclamped ladder. Three
-inputs reach the identity that way: $u=0$ maps to the order-2 point, and the
-two $u$ with $1+2u^2=-A$ map to the order-4 point $x=1$; the exhaustive check
-of \S\ref{sec:verification} confirms that no element code hits any of them.
-Point encodings are read the same way, with bit 255 cleared and no reduction,
-so $2^{255}$ and $p$ are non-canonical encodings of zero
-(\S\ref{sec:limits}). The intent is to obtain
-points in the prime-order subgroup with unknown discrete
-logarithms~\cite{curve25519,elligator,rfc7748}.
+$\ell=2^{252}+27742317777372353535851937790883648493$, and the Curve25519
+basepoint is $G$ ($u=9$, order $\ell$). Its ladder takes the supplied scalar
+without X25519 clamping so that the specified scalar values and their
+mod-$\ell$ inverses are applied unchanged, keeping scalar compositions and
+deterministic audits exact. Hash-to-point is SHA-256 followed by the x-only
+Elligator~2 map and multiplication by 8. Three conventions are load-bearing
+for byte reproduction:
+\begin{enumerate}
+  \item The digest is read as a little-endian integer with bit 255 cleared and
+    is not reduced modulo $p$; the nineteen values in $[p,2^{255})$ act modulo
+    $p$.
+  \item The map is RFC~9380 Appendix~F.3 with $Z=2$: $x_1=-A/(1+2u^2)$
+    ($A=486662$) is taken when $x_1^3+Ax_1^2+x_1$ is a square in
+    $\mathbb{F}_p$, otherwise $x_2=-x_1-A$; for $u\neq 0$ (and $1+2u^2\neq 0$,
+    handled by setting $2u^2\leftarrow 0$) exactly one candidate is a square.
+  \item The result is multiplied by 8 with the unclamped ladder. Five field
+    inputs $u\in\mathbb{F}_p$ reach the identity after cofactor clearing:
+    $u=0$ maps via $x_2$ to the order-2 point $x=0$, the two roots of
+    $1+2u^2=-A$ map via $x_1$ to the order-4 point $x=1$, and the two roots of
+    $2(A+1)u^2=-1$ map via $x_2$ to $x=1$. The exhaustive check of
+    \S\ref{sec:verification} confirms that no 16-bit element code hits any of
+    them.
+\end{enumerate}
+Raw ladder inputs are decoded the same way, with bit 255 cleared and no
+reduction, so $2^{255}$ and $p$ are non-canonical encodings of zero
+(\S\ref{sec:limits}). The intent is to obtain points in the prime-order
+subgroup with unknown discrete logarithms~\cite{curve25519,elligator,rfc7748}.
 This single-map construction is not an RFC~9380 uniform hash-to-curve
 suite~\cite{rfc9380}; that standard's security results must not be imported
 without justification. Correctness below is conditional on nonidentity
-prime-order points and distinct point encodings for the relevant inputs.
-The privacy of this particular encoding requires separate analysis.
+prime-order points and distinct point encodings for the relevant inputs;
+privacy of this encoding requires separate analysis.
 
 \paragraph{Deterministic derivations.}
-Let $s_i$ be a secret 32-byte seed for party $i$. Use an independent seed per
-party and match; an epoch or round must not reuse a previously exposed seed.
-For a round $r$ and element code $t$ the reference defines
+Let $s_i$ be a secret 32-byte seed for party $i$, chosen independently per
+party and match and never reused after disclosure (nor shared across the
+two-flight and sealed-envelope layers, which both hash the \texttt{DCHD} tag).
+For a round $r$ and 16-bit element code $t$ the two-flight reference defines
 \begin{align*}
  P_t &= \HtoC(\mathtt{DCHT}\concat\mathrm{LE16}(t)),\\
  \alpha_{i,r} &= \mathrm{mask}_{252}
@@ -129,25 +161,20 @@ For a round $r$ and element code $t$ the reference defines
  D_{i,r,j} &= \HtoC(\mathtt{DCHD}\concat s_i\concat
                           \mathrm{LE32}(r)\concat\mathrm{LE16}(j)).
 \end{align*}
-The tags are raw four-byte ASCII strings without a terminator; $\mathrm{LE16}$
-and $\mathrm{LE32}$ are little-endian 16- and 32-bit encodings.
-Here $\mathrm{mask}_{252}$ clears the high four bits of byte 31 of the
-little-endian scalar, replacing zero by one. This is masking, not modular
-reduction or X25519 clamping. It produces a nonzero scalar below $2^{252}$,
-hence below the subgroup order. The API accepts 16-bit element codes and a
-16-bit round, although the round's hash preimage occupies four bytes. A caller
-must not wrap the round under the same seed.
+Tags are raw four-byte ASCII strings without a terminator; $\mathrm{LE16}$ and
+$\mathrm{LE32}$ are little-endian 16- and 32-bit encodings. Here
+$\mathrm{mask}_{252}$ clears the high four bits of byte 31 of the
+little-endian scalar and replaces all-zero by one, yielding a nonzero scalar
+in $[1,2^{252}-1]\subset(0,\ell)$. Callers must not wrap the 16-bit round
+counter under the same seed.
 
-Set $N=128$. Let $n_i\leq N$ be the number of codes party $i$ supplies;
-duplicates are kept, so $n_i$ is a count rather than a cardinality and
-$V_i$ below is read as a list. The pad indices are $j=n_i,\ldots,N-1$. Real
-points and pad points are blinded together and sorted in ascending
-lexicographic order of their 32-byte encodings (\texttt{memcmp} order, not
-numeric order). The order
-in which the caller enumerates the real set does not affect the result. The private seeds still require secure random
-initialization; deterministic derivation does not eliminate that requirement.
+Set $N=128$. Let $n_i\leq N$ be the count of codes party $i$ supplies
+(duplicates are kept). Pad indices are $j=n_i,\ldots,N-1$. Real points and pad
+points are blinded together and sorted in ascending lexicographic order of
+their 32-byte encodings (\texttt{memcmp} order, not numeric order), so
+enumeration order does not affect the output.
 
-\paragraph{Messages.}
+\paragraph{Messages and finishing.}
 Suppressing the round subscript, for $i\in\{A,B\}$ define
 \begin{align*}
  S_i&=\operatorname{sort}\bigl(
@@ -155,300 +182,494 @@ Suppressing the round subscript, for $i\in\{A,B\}$ define
        \{\alpha_i D_{i,r,j}:n_i\leq j<N\}\bigr),\\
  Q_A&=\alpha_A P_a,\qquad Q_B=\alpha_B P_b.
 \end{align*}
-The first flight sends $(S_A,Q_A)$ from $A$ to $B$ and $(S_B,Q_B)$ in the
-other direction. The second sends
-\[
- A\longrightarrow B:\ R_A=\alpha_A Q_B,
- \qquad B\longrightarrow A:\ R_B=\alpha_B Q_A.
-\]
-Party $A$ computes
+Flight~1 sends $(S_A,Q_A)$ and $(S_B,Q_B)$; flight~2 sends
+$R_A=\alpha_A Q_B$ and $R_B=\alpha_B Q_A$. Party $A$ computes
 \[
  b_A=\bigl[R_B\in\{\alpha_A s:s\in S_B\}\bigr],
 \]
-and $B$ computes the analogous result. This costs a scan of the padded set;
-there is no early exit in the C++ implementation. The comparison is byte
-equality of canonical encodings: the set entries pass through the ladder,
-which canonicalizes them, while $R_B$ is compared as received, so a responder
-must send the canonical encoding.
+and $B$ computes the analogous result. In the raw implementation
+(\texttt{petFinish}), this runs $N=128$ scalar multiplications over $S_B$ with
+no early exit.
 
-\begin{theorem}[Conditional honest correctness]
+\paragraph{Single-ladder inverse-scalar finishing.}
+Because $0<\alpha_A<\ell$ and $\ell$ is prime, $\alpha_A$ has a unique
+multiplicative inverse $\alpha_A^{-1}=\alpha_A^{\ell-2}\bmod\ell$. For
+canonical prime-order inputs, $\alpha_A s = R_B$ holds if and only if
+$s = \alpha_A^{-1} R_B$. The helper \texttt{petFinishInv} mirrors the
+single-ladder unblinding of Dungeon Channel's \texttt{petNoiseHit}: it
+computes $c = \alpha_A^{-1} R_B$ in \emph{one} ladder and scans all $N$
+entries of $S_B$ for byte equality with $c$, cutting finishing work from $N$
+ladders to one. Unlike \texttt{petNoiseHit} (which checks canonicality only on
+$R_B$ because \texttt{MV\_FLIGHT} decoding already gates $N$),
+\texttt{petFinishInv} applies full \texttt{pointAcceptable} (\S\ref{sec:silent})
+to $R_B$ (returning 0 on non-canonical or small-order $R_B$) and compares each
+entry of $S_B$ against the canonical $c$ without rejecting the entire set. On
+honest prime-order transcripts \texttt{petFinishInv} and \texttt{petFinish}
+always agree; on malformed transcripts they differ by design, and outside the
+prime-order subgroup (canonical twist or mixed-order points)
+$\alpha_A\alpha_A^{-1}\equiv 1$ holds only modulo $\ell$, so the two can
+disagree in either direction (neither output is meaningful there).
+
+\begin{theorem}[Conditional honest correctness of two-flight membership]
 If both parties use the specified inputs and derivations, all point outputs
 are nonidentity points of the prime-order subgroup, the scalars are nonzero
-modulo its order, and the points derived from distinct real or dummy
-preimages used in the execution have distinct x-coordinates, then
-$b_A=[a\in V_B]$ and $b_B=[b\in V_A]$.
+modulo $\ell$, and the points derived from distinct real or dummy preimages
+used in the execution have distinct $x$-coordinates, then
+$b_A=[a\in V_B]$ and $b_B=[b\in V_A]$ under both \texttt{petFinish} and
+\texttt{petFinishInv}.
 \end{theorem}
 \begin{proof}
-For each real entry $t$ in $B$'s set,
+For each real entry $t\in V_B$,
 $\alpha_A(\alpha_B P_t)=\alpha_B(\alpha_A P_t)$.
-Multiplication by the nonzero product $\alpha_A\alpha_B$ is a bijection in
-the prime-order subgroup. With x-only encodings it is also a bijection on the
-classes $\{P,-P\}$. Thus its output equals $R_B$ precisely when the input
-class equals that of $P_a$. The distinctness hypothesis excludes a false
-match from another real point or a domain-separated dummy. Consequently the
-scan succeeds precisely when $a\in V_B$. The other direction is identical.
+Multiplication by the nonzero product $\alpha_A\alpha_B\bmod\ell$ is a
+bijection in the prime-order subgroup and on its $x$-only classes $\{P,-P\}$,
+so $\alpha_A(\alpha_B P_t)$ equals $R_B=\alpha_B(\alpha_A P_a)$ precisely when
+$P_t$ lies in the class of $P_a$; equivalently,
+$\alpha_A^{-1} R_B = \alpha_B P_a$ equals $\alpha_B P_t$ under the same
+condition. Every nonidentity prime-order point has a canonical encoding that
+passes \texttt{pointAcceptable}. The distinctness hypothesis excludes
+collisions with other real elements or domain-separated dummies, so both
+finishing scans return 1 precisely when $a\in V_B$. The other direction is
+identical.
 \end{proof}
 
-The theorem establishes correctness, not privacy, input validity, or fairness.
-For the real universe the distinctness hypothesis is checked exhaustively:
-\texttt{make test} computes all $2^{16}$ element points and confirms that
-none is the identity and that no two share an x-coordinate. It remains a
-hypothesis for the seed-dependent dummies. Assigning a negligible failure
-probability there requires an explicit model of the hash-to-point
-distribution; a generic SHA-256 birthday bound alone is not a proof about
-this nonuniform map.
+As with \S\ref{sec:silent}, this theorem establishes conditional correctness,
+not privacy, input validity, or fairness. Distinctness over the $2^{16}$ real
+element codes is verified exhaustively by \texttt{make test}; distinctness
+against seed-dependent dummies remains an explicit hypothesis.
+
+\section{Sealed-envelope silent sight reads}
+\label{sec:silent}
+
+\paragraph{Why Dungeon Channel moved beyond two-flight sight.}
+In a tactical fog-of-war game, publishing a sight response $R_B=\alpha_B Q_A$
+has two structural drawbacks: it notifies a player that an encounter occurred
+(or couples both directions symmetrically), and it acts as a chosen-$Q$ oracle
+against the responder's sight set (\S\ref{sec:limits}). By wire version~3
+(\texttt{5b050fc2}), Dungeon Channel had already replaced the two-flight sight
+exchange with a \emph{sealed-envelope silent read}; wire version~7
+consolidated that exchange into a merged 32-point set $T$, folded the victim
+point into $Q$, separated the \texttt{DCHY} sight seed across $Q$ and $T$, and
+switched to fixed-base dummies, and wire version~8 compacted the per-seat
+wire layout (\S\ref{sec:verification}). The standalone v7/v8 sight primitives
+are implemented in \texttt{include/fow.hpp} and \texttt{src/fow.cpp}.
+
+\paragraph{Wire point-acceptance gate.}
+Before using a peer-supplied 32-byte point, \texttt{pointAcceptable} checks
+two conditions on its raw little-endian bytes:
+\begin{enumerate}
+  \item \emph{Canonicality:} the integer is strictly below $p=2^{255}-19$
+    (rejecting $p$, $p+1$, and any string with bit 255 set, which the raw
+    ladder would silently alias to canonical coordinates).
+  \item \emph{Non-small-order:} the coordinate is not among the five canonical
+    values below $p$ whose point order divides 8 on Curve25519 or its
+    quadratic twist: $0$, $1$, $p-1$, and the two order-8 coordinates (in
+    little-endian hex, matching \texttt{src/fow.cpp}):
+    \begin{align*}
+      x_a &= \texttt{e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800},\\
+      x_b &= \texttt{5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157}.
+    \end{align*}
+\end{enumerate}
+This is intentionally \emph{not} a full on-curve Euler check: large-order
+points on the quadratic twist pass. On a metered referee path, an Euler
+criterion per wire point would add an exponentiation to every accepted point;
+we state no quantitative leakage bound for accepted twist points without a
+separate analysis.
+
+\paragraph{Separated sight seed, merged set $T$, and fixed-base dummies.}
+Each seat derives a long-lived silent-sight seed from its match-initial master
+secret $m_{i,0}$:
+\[
+ \sigma_i = \sha(\mathtt{DCHY}\concat m_{i,0}),
+\]
+distinct from per-epoch path and noise seeds (\S\ref{sec:verification}), so
+mid-match epoch reveals never disclose $\sigma_i$. For absolute round $r$,
+victim and observer per-round scalars are
+\begin{align*}
+ \rho_{j,r} &= \mathrm{mask}_{252}(\sha(\mathtt{DCHG}\concat\sigma_j\concat\mathrm{LE32}(r))),\\
+ \delta_{i,r} &= \mathrm{mask}_{252}(\sha(\mathtt{DCHH}\concat\sigma_i\concat\mathrm{LE32}(r))).
+\end{align*}
+Set $N_{\mathrm{sil}}=32$ (\texttt{SIL\_PAD}). Rather than computing Elligator~2
+and a second ladder for each pad slot, fixed-base dummies derive a per-slot
+scalar and multiply the Curve25519 basepoint $G$:
+\begin{align*}
+  \tilde{D}_{i,r,k} &= s_{i,r,k}\cdot G,\\
+  s_{i,r,k} &= \mathrm{mask}_{252}(\sha(\mathtt{DCHD}\concat\sigma_i\concat
+               \mathrm{LE32}(r)\concat\mathrm{LE16}(k))).
+\end{align*}
+Every $\tilde{D}_{i,r,k}$ lies in the prime-order subgroup generated by $G$,
+accelerates off-consensus via a precomputed Ed25519 fixed-base table, and is
+recomputed statelessly in consensus via one ladder. Because \emph{no} outer
+round scalar multiplies $\tilde{D}_{i,r,k}$, folding $r$ into the
+\texttt{DCHD} preimage is strictly necessary even if no scalar is ever
+disclosed: without $r$, identical pad coordinates would repeat across rounds
+and two flights would share $N_{\mathrm{sil}}-\max(n_r,n_{r'})$ pad entries,
+exposing $\max(n_r,n_{r'})$ directly on the wire.
+
+Observer $i$ publishes a merged sight-and-lock set $T_{i,r}$ of
+$N_{\mathrm{sil}}=32$ sorted points (1,024~bytes):
+\[
+ T_{i,r} = \operatorname{sort}\bigl(
+   \{\delta_{i,r} P_t : t\in V_i\} \cup
+   \{\tilde{D}_{i,r,k} : n_i \leq k < N_{\mathrm{sil}}\}\bigr),
+\]
+and victim $j$ commits its blinded position $Q_{j,r}=\rho_{j,r} P_a$ (32~bytes;
+the former separate victim point $B$ is folded into $Q$).
+
+\paragraph{Encrypted opening bank and silent decryption.}
+Let $\omega_{j,r}$ be victim $j$'s 19-byte commitment opening tail
+(\texttt{SIL\_BOX\_BYTES}; in Dungeon Channel,
+$x\concat y\concat\mathrm{action}\concat\mathrm{salt}_r$) bound by $j$'s
+standing commitment $C_{j,r}$. After verifying every entry of observer $i$'s
+set $T_{i,r}$ with \texttt{pointAcceptable}, victim $j$ publishes a bank of
+$N_{\mathrm{sil}}=32$ boxes (608~bytes per observer):
+\begin{align*}
+ X_k &= \rho_{j,r}\,T_{i,r}[k],\\
+ \mathrm{pad}(X,j,i,r) &= \sha(\mathtt{DCHK}\concat X\concat \mathrm{u8}(j)\concat
+                          \mathrm{u8}(i)\concat \mathrm{LE16}(r))[0\ldots 19),\\
+ \mathrm{box}_{j\to i,r}[k] &= \omega_{j,r} \oplus \mathrm{pad}(X_k, j, i, r).
+\end{align*}
+To test whether victim $j$ stood inside $V_i$, observer $i$ checks
+\texttt{pointAcceptable}($Q_{j,r}$), computes \emph{one} scalar multiplication
+$X^*=\delta_{i,r} Q_{j,r}$ and one 19-byte key
+$K^*=\mathrm{pad}(X^*, j, i, r)$, and trial-XORs $K^*$ against all 32 boxes
+without early exit, accepting a candidate plaintext $\hat{\omega}$ only when
+it satisfies victim $j$'s standing commitment $C_{j,r}$. Under the surrounding
+channel's commitment binding assumptions, that check serves as an
+authenticated opening predicate: a fabricated box cannot decrypt to an opening
+the victim did not commit. In Dungeon Channel, victim $j$ emits a fixed-size
+608-byte slot per peer every round (an encrypted bank for an active peer, or
+deterministic filler via \texttt{silPadSlot} otherwise) and receives no reply;
+the first signal a read occurred is when the observer acts on it publicly.
+
+\begin{theorem}[Conditional honest correctness of the sealed-envelope read]
+Suppose observer $i$ and victim $j$ follow the derivations above, all real
+tile points and fixed-base dummies are nonidentity prime-order points, the
+scalars $\delta_{i,r},\rho_{j,r}$ are nonzero modulo $\ell$, the $x$-coordinates
+of $\{P_t:t\in V_i\}\cup\{P_a\}$ are pairwise distinct across distinct element
+codes, no dummy satisfies $\tilde{D}_{i,r,k}=\pm\delta_{i,r}P_a$, no
+nonmatching shared point $X_k\neq X^*$ produces a truncated pad collision
+$\mathrm{pad}(X_k,j,i,r)=K^*$, and the commitment predicate accepts
+$\omega_{j,r}$ and no distinct 19-byte string recovered from the remaining
+boxes. Then \texttt{silOpenBank} recovers $\omega_{j,r}$ if $a\in V_i$, and
+recovers nothing if $a\notin V_i$.
+\end{theorem}
+\begin{proof}
+Every entry of $T_{i,r}$ and $Q_{j,r}$ is a canonical nonidentity prime-order
+point and passes \texttt{pointAcceptable}. If $a\in V_i$, then some index $k$
+holds $T_{i,r}[k]=\delta_{i,r} P_a$, so
+$X_k = \rho_{j,r}(\delta_{i,r} P_a) = \delta_{i,r}(\rho_{j,r} P_a) = X^*$,
+yielding $\mathrm{box}_{j\to i,r}[k]\oplus K^* = \omega_{j,r}$, which
+satisfies the commitment predicate. If $a\notin V_i$, then by element
+distinctness and $\tilde{D}_{i,r,k}\neq\pm\delta_{i,r}P_a$, no slot $k$ has
+$X_k = X^*$; by the pad-noncollision hypothesis, every slot has
+$\mathrm{pad}(X_k,j,i,r)\neq K^*$, so every decrypted candidate
+$\hat{\omega}_k = \omega_{j,r}\oplus\mathrm{pad}(X_k,j,i,r)\oplus K^*$ is
+distinct from $\omega_{j,r}$, and by the commitment-predicate hypothesis none
+is accepted.
+\end{proof}
+
+As in Theorem~1, this theorem states conditional correctness only. It is not a
+proof of CCA security or simulation-based privacy against active adversaries
+(e.g., an observer publishing malformed $T$ or a third party observing
+transcripts), nor does masking $s_{i,r,k}$ to 252 bits replace a formal
+indistinguishability proof for the padded set.
 
 \section{Transcript binding and game adjudication}
 \label{sec:audit}
 
-\paragraph{What the library commits.}
-\texttt{petFlightHash} constructs a binary Merkle tree with 256 leaves.
-Leaves 0--127 contain the sorted set, leaf 128 contains $Q$, leaf 129
-contains $R$, and the remaining leaves contain 32 zero bytes. The hashes are
+\paragraph{What the standalone library commits.}
+\texttt{petFlightHash} builds a 256-leaf binary Merkle tree (depth~8) over the
+historical two-flight exchange: leaves 0--127 hold the sorted set $S$, leaf
+128 holds $Q$, leaf 129 holds $R$, and leaves 130--255 hold 32 zero bytes:
 \begin{align*}
  L_j&=\sha(\mathtt{DCHV}\concat\mathtt{00}\concat\mathrm{LE16}(j)
                                       \concat\mathrm{point}_j),\\
  H(L,R)&=\sha(\mathtt{DCHV}\concat\mathtt{01}\concat L\concat R).
 \end{align*}
-The prefixes are single bytes and separate leaves from internal nodes; the
-index binds a point to its slot. Nodes pair adjacent entries $(2m,2m+1)$ of
-each level with the lower index on the left, level by level up to the root.
-An opening carries eight sibling hashes, bottom level first. It proves membership in a
-committed transcript, not that the transcript was computed honestly.
+Domain separation (\texttt{0x00}/\texttt{0x01}) prevents leaf/node confusion,
+and binding the leaf index prevents moving a point between slots. Verifying an
+opening (256~bytes of sibling hashes; 290~bytes with point and 16-bit index)
+runs nine SHA-256 evaluations (one leaf hash plus eight interior hashes) and
+proves membership in a committed root, not honest computation. The surrounding
+channel must authenticate the root and enforce message ordering ($Q$ fixed
+before $R$, and flights fixed before disclosures).
 
-The root must be authenticated by the surrounding channel. The bytes a client
-uses to make a decision must be the authenticated bytes that a later judge
-checks. Recomputing an honest transcript cannot prove what an opponent sent
-over an unauthenticated side channel. Ordering also matters: $Q$ must be fixed
-before its response is computed, and a root containing $R$ cannot be formed
-until the peer's $Q$ is available. The library supplies no scheduling or
-signature protocol that enforces these requirements.
+\paragraph{Deterministic reconstruction and pigeonhole accusations.}
+Once a seat's history and seeds are authenticated by the accepted channel
+state, a verifier can recompute any expected element and check it against
+committed transcripts. A single Merkle opening cannot prove an expected entry
+is \emph{absent} from a sorted block. To prosecute omission or substitution
+without rebuilding an entire 113-entry block inside a metered referee, Dungeon
+Channel uses a pigeonhole rule (\S\ref{sec:verification}): every slot of a
+fixed-size block ($T$ or $N$) is owed (either a real tile or a specific pad
+index $k\geq |V|$), so inserting a foreign point necessarily evicts at least
+one owed point. A filer ships the published block plus the complementary
+subtree hash (rebuilding the committed depth-8 root) and names one owed
+element absent from it; the referee recomputes that single point and scans the
+block.
 
-\paragraph{Deterministic reconstruction.}
-Once a position, its game history and the relevant seed have been
-authenticated, a verifier can recompute an expected query or set entry and
-compare it with the committed transcript. A full replay can check the path and
-facing against the map. Where the game provides a sound witness identifying a
-specific inconsistency, one point recomputation and a Merkle opening can avoid
-rebuilding an entire flight inside the referee. A membership opening alone
-cannot establish that an expected entry is absent, or that the whole set is
-correct; those cases need additional evidence and game-specific rules.
+Determinism alone does not bind inputs or justify convicting on an
+unauthenticated reveal. A mismatch under a newly supplied seed rejects the
+reveal; conviction requires that the accused's seed was already sealed by its
+accepted history (or rolls deterministically from its authenticated
+$m_{i,0}$).
 
-Determinism is necessary for this reconstruction but does not by itself bind
-an input, prove a seed was chosen honestly, or ensure that a complaint can be
-assembled. In particular, a mismatch under a newly supplied, unauthenticated
-seed justifies rejecting that reveal, not automatically convicting its sender
-for an earlier transcript. A subsequent dispute can attribute that mismatch
-only after the seed itself has been authenticated by the game's accepted
-history.
-
-\paragraph{Epoch disclosures.}
-A disclosed seed allows anyone with the transcript to recompute the epoch's
-scalars, undo its blinding, and enumerate the small public element universe.
-Privacy is therefore temporary. A game that needs to hide future positions
-must end or re-key the affected secret's use before play resumes. Bounded
-re-keying needs an explicit terminal or reduced-privacy rule when the bound is
-reached; neither this library nor determinism supplies that rule. Deriving
-independent path and protocol secrets prevents a partial reveal of one secret
-from automatically disclosing the other.
-
-Including the round in every dummy derivation prevents reuse of the same raw
-pad after a single round's scalar has been exposed. With a fixed pad, recovered
-raw dummy points can be used in later chosen queries to test whether those
-points are still present. Their occupancy depends on set size. Round-dependent
-padding removes that particular persistent handle; it does not restore
-privacy after the seed itself is revealed. A single disclosed $\alpha_r$
-likewise unblinds that round completely: $\alpha_r^{-1}\bmod\ell$ applied
-to $S_r$ and $Q_r$, followed by a table lookup over the public universe,
-yields the round's set, its position and the exact number of real entries,
-since the dummies are the entries that hit nothing.
+\paragraph{Epoch disclosures and seed separation.}
+A revealed seed exposes everything derived from it retrospectively. Separating
+$\sigma_i=\sha(\mathtt{DCHY}\concat m_{i,0})$ (used for $Q$ and $T$, revealed
+only at terminal settlement) from per-epoch $(\mathrm{pathSeed}_e,
+\mathrm{petSeed}_e)$ (one-way images of a rolling epoch master $m_{i,e}$,
+revealed on mid-match escalations) ensures that a mid-match proof reveals
+neither past nor future silent-read scalars to bystanders. Bounded re-keying
+still needs an explicit cap policy (in Dungeon Channel, a capped seat stays
+public at the contact rung rather than returning to fog on an already-exposed
+seed).
 
 \paragraph{Sampling and penalties.}
-If an audit samples a round uniformly and independently after a fixed pattern
-of $k$ deviations in $n$ rounds, it detects a queried deviation with
-probability $k/n$. That statement is conditional. A deterministic hash over
-player-controlled commitments is not automatically an unbiased or
-unpredictable sample: grinding, reveal ordering and selective aborts need to be
-analysed. We make no unconditional catch-rate claim for the game.
-
-Public evidence permits a penalty only if the rules admit that evidence,
-identify the responsible party soundly, and give an honest player time and
-standing to submit it. Players eliminated during play may still need to file
-before settlement. A later penalty cannot retract information already learned,
-and no stake size alone proves that cheating is irrational. This is
-accountability under explicit conditions, not general malicious-secure PSI.
+If an audit samples one round uniformly and independently after $k$ fixed
+deviations in $n$ rounds, detection probability is $k/n$. Deterministic hashes
+over player-controlled commitments are not automatically unbiased: reveal
+ordering, grinding, and selective aborts must be analysed, and we make no
+unconditional catch-rate claim. Penalties require sound attribution, standing
+for eliminated players before settlement, and bounded filings; they cannot
+retract leaked information, and stake size alone does not prove honesty is
+dominant.
 
 \section{Privacy and implementation limits}
 \label{sec:limits}
 
 \paragraph{Leakage must be specified.}
-The intended result is one membership bit per direction. Fixed-size padding
-hides the number of real entries from message length, but the transcript also
-exposes equality patterns. Duplicate inputs produce duplicate blinded points;
-$Q_i$ can be compared directly with $S_i$ to determine whether a party's own
-query occurs in its own set. For the sighting application that latter fact is
-normally public, since a tile sees itself. A general caller must account for
-it. The responses also expose equality across parties:
-$R_A=\alpha_A\alpha_B P_b$ and $R_B=\alpha_B\alpha_A P_a$ encode the same
-class exactly when $P_a=\pm P_b$, so any holder of the transcript learns
-whether $a=b$ without any secret; with several peers the same holds for
-every pair, since the two responses a pair exchanges are equal exactly when
-that pair holds the same element. The API accepts duplicates and does not enforce a game's input
-invariants.
-
-Even correct membership bits reveal constraints on positions. Repeated
-negatives, map geometry, public actions and colluding observers can narrow the
-candidate set. Independent queries by several peers also change the oracle
-access available under one player's scalar. A two-party argument cannot be
-silently promoted to security against coalitions in a multi-player game.
+Padding hides set size from message length, not every equality pattern.
+Duplicate inputs produce duplicate blinded points. In two-flight exchanges,
+$Q_i$ can be compared against $S_i$ (testing self-membership), and the pair's
+responses $R_A=\alpha_A\alpha_B P_b$ and $R_B=\alpha_B\alpha_A P_a$ coincide
+exactly when $P_a=\pm P_b$, exposing element equality to any transcript
+holder. In sealed-envelope exchanges, $T$ uses $\delta_i$ while $Q$ uses
+$\rho_j$, eliminating $Q$/$T$ self-comparison and cross-party response
+equality, while duplicate entries in $T$ remain visible as repeated points.
+Even honest sighting and hearing outputs leak positional constraints over
+time; repeated negatives, map geometry, public actions, and colluding peers
+narrow candidate sets. Two-party arguments do not automatically lift to
+coalitions.
 
 \paragraph{A privacy proof is still required.}
-Commutative DH matching has extensive security literature, but those proofs
-have exact protocol, group, encoding and adversary assumptions. Here a peer can
-submit an arbitrary encoded point and receive its multiplication by the
-responder's scalar. This is more than a passive transcript view. Describing
-DDH or one-more-DH as relevant assumptions is not a reduction for this
-implementation. We do not claim a simulation-based privacy theorem, including
-for the single-map x-only encoding, auxiliary inputs, or concurrent sessions.
+Commutative DH matching and DH-derived symmetric pads have extensive
+literature, but security proofs depend on exact group, encoding, hash-model,
+and adversary assumptions. We do not claim a simulation-based privacy theorem
+for either layer, including for single-map x-only Elligator~2, 252-bit masked
+fixed-base dummies, truncated SHA-256 pads, or concurrent multi-party sessions.
 
 \paragraph{Known discrete logarithms break the design.}
-If $P_t=h_tG$ for a public nonzero scalar $h_t$, a requester knows the discrete
-log of its own query: $Q_A=(\alpha_A h_a)G$. From the response it obtains
-\[
- K=(\alpha_A h_a)^{-1}R_B=\alpha_B G.
-\]
-It can then enumerate $h_tK$ over the public universe and compare these values
-with $S_B$, recovering all real elements of $B$'s set. This works during an
-otherwise honest exchange and needs no guess about which set entry is real.
-The independent tests include this counterexample. It explains why replacing
-hash-to-point with a publicly known scalar times a base point is invalid; it
-does not prove the security of every alternative map.
+If $P_t=h_t G$ for a public nonzero scalar $h_t$, a two-flight requester
+recovers $K=(\alpha_A h_a)^{-1}R_B=\alpha_B G$ from one response and
+enumerates $h_t K$ against $S_B$ to recover every real element of $B$'s set
+(demonstrated by \texttt{make verify}). Likewise in sealed-envelope sight,
+public discrete logarithms on $P_t$ would let any receiver of $T$ test
+$h_t^{-1} T[k]$ across pairs of slots to recover the entire visible beam
+without any interaction. Hash-to-point with unknown discrete logs is therefore
+load-bearing in both layers.
 
-\paragraph{Active inputs are not validated.}
-A participant can submit any group element as its query (a chosen tile, the
-peer's own published $Q$, or, with full coordinates, a sum of tile points) and
-compare the single response against both $S$ and $Q$. Each response is
-therefore one chosen predicate over the responder's set and position, not
-only one tile's membership: $Q=P_x+P_y$ answers $[x\in V]\wedge[y\in V]$,
-and comparing the response with the responder's own $Q$ answers whether the
-two positions are equal. A participant can also answer with any point other
-than $\alpha Q$, which forces the peer's result to 0 while its own result
-stays correct, or fabricate a set. The raw reference ladder accepts arbitrary
-32-byte inputs without a canonical-encoding or subgroup gate. An all-zero
-forged set and response make \texttt{petFinish} return 1, regardless of the
-claimed geometry; so do the non-canonical encodings of zero ($p$ and
-$2^{255}$), and given a zero response a single such entry among honest ones
-suffices. Low-order
-points on the curve or its twist force the result with probability $1/2$ or
-$1/4$ according to their order, so they are not harmless merely because
-their scalar leakage is limited; a validation gate must canonicalize before
-rejecting them. The reference library has no such gate; the current game
-refuses non-canonical and small-order second-lock and victim points at decode
-(\S\ref{sec:verification}). The correctness theorem excludes all of these
-inputs; deployments need their own validation and security argument. Hash
-commitments can authenticate malicious bytes just as readily as honest ones.
+\paragraph{Active inputs and point gating.}
+In two-flight membership, an arbitrary query $Q$ acts as a chosen predicate
+over the responder's set, and a doctored response forces the peer's bit to 0.
+Raw unvalidated \texttt{petFinish} accepts arbitrary 32-byte inputs: an
+all-zero forged set and response (or non-canonical zero $p$ or $2^{255}$ with
+a zero response) always returns 1, and low-order curve or twist points force
+matches with constant probability. Input validation differs across helpers:
+\texttt{petFinishInv} applies \texttt{pointAcceptable} to $R_B$ only (without
+pre-validating $S_B$); standalone \texttt{silBoxBank} validates every entry of
+$T_{i,r}$ and \texttt{silObserverPad} validates $Q_{j,r}$; and Dungeon Channel
+applies \texttt{pointAcceptable} at wire decode of \texttt{MV\_COMMIT} ($Q$)
+and \texttt{MV\_FLIGHT} ($T$ and $N$), while its low-level \texttt{silBoxBank}
+assumes decoded $T$ and \texttt{petNoiseHit} checks canonicality on the
+response. In all cases \texttt{pointAcceptable} admits large-order twist
+points (\S\ref{sec:silent}), and hash commitments authenticate malicious bytes
+as readily as honest ones, so active forgeries (such as garbled envelope boxes
+or fabricated sets) still require game-specific settlement rules.
 
 \paragraph{Execution and liveness.}
-The implementation is not hardened against timing or memory-access
-observations: sorting and comparisons are data-dependent. Fixed loop counts
-for the ladder and finishing scan do not establish constant-time execution.
-The Merkle helpers share a scratch buffer, so callers must serialize their
-use; a concurrent call returns a wrong root without any error. The library has
-no timeout, reliable-delivery or fair-output mechanism, and no limit on how
-many queries a seed answers: \texttt{petRespond} is a pure function, so the
-caller must answer exactly one $Q$ per seed, round and peer. These are
-obligations of the surrounding system, not consequences of the algebra.
+Neither implementation is hardened against timing or memory-access side
+channels: sorting (\texttt{sortPoints}) and table lookups are data-dependent,
+and fixed loop counts in \texttt{ladder}, \texttt{petFinish},
+\texttt{petFinishInv}, and \texttt{silOpenBank} do not establish constant-time
+execution. The Merkle helpers share static scratch storage and must be
+serialized by callers. The library provides no timeout, reliable delivery,
+fair output, or per-round query rate limit (\texttt{petRespond} is pure).
 
-\section{Current game and verification}
+\section{Dungeon Channel wire version 8 and verification}
 \label{sec:verification}
 
-Dungeon Channel revision \texttt{5b050fc2} uses wire version 3~\cite{dchrepo}.
-Its sight exchange no longer publishes the old $\alpha_i Q_j$ response.
-Instead, the watched player publishes sealed-envelope material from which an
-eligible watcher can obtain a read without notifying the watched player.
-The code retains a separate hearing response and uses additional secrets,
-flight fields and settlement evidence. This is a different protocol surface;
-its full correctness and privacy do not follow from the reference theorem.
+Dungeon Channel's wire-version-8 tree is pinned here at revision
+\texttt{881f7e4c}~\cite{dchrepo}, with rules artifact
+\texttt{blob/rules.wasm} (SHA-256 \texttt{79e88e71...}). Compared with the
+September~2026 wire version~3 (\texttt{5b050fc2}) previously summarized in
+this repository, the protocol has evolved substantially:
 
-At that revision the per-element primitive is unchanged: the scalar
-derivation, the element and pad encodings, the sort order and the Merkle leaf
-and node preimages are those of the reference, and
-\texttt{dungeon\_curve.cpp} reproduces the fixture's set block and query from
-the same 55 codes. The flight is not: it carries a 128-point hearing block and
-a 128-point second lock, its tree has depth 9 with the query at leaf 256 and
-the response leaf vacant, and the published second-lock and victim points are
-refused unless canonical and not of small order (\texttt{pointAcceptable}), a
-check the reference does not make; the set and hearing points are deliberately
-not gated. The
-fixture's set is omnidirectional; the facing beam of $V(w,f)$ entered the
-game on 2026-08-18.
+\begin{itemize}
+  \item \emph{Consolidated 32-point sight-and-lock $T$ and folded victim point
+    $Q$.} Wire version~3 already used sealed-envelope sight with a separate
+    128-point lock and \texttt{DCHY}/\texttt{DCHG}/\texttt{DCHH}/\texttt{DCHK}/\texttt{DCHN}
+    derivations. Wire version~7 (\texttt{eb7a938}) merged the sight set and
+    second lock into a single 32-point set $T$ (Dungeon Channel's
+    \texttt{PET\_PAD = 32}, vs.\ \texttt{fow::PET\_PAD = 128}), folded the
+    victim point $B$ into $Q=\rho_r P_{\mathrm{me}}$, separated $\sigma_i$
+    for $Q$/$T$ from per-epoch \texttt{petSeed} for $N$, switched dummies to
+    fixed-base $s_k G$, and removed legacy dispute arm~1. On valid inputs this
+    sight exchange matches \S\ref{sec:silent} byte-for-byte.
+  \item \emph{Audited 113-point hearing ball $N$ with gait twist.}
+    A walking or sprinting seat publishes a 113-point blinded ball $N$
+    (\texttt{NOISE\_PAD = 113}, the exact $\ell_1$ maximum for
+    \texttt{EARSHOT\_BALL = 7}) under per-epoch $\beta_r$ (\texttt{DCHN}) and
+    a public sprint twist $\mathrm{mask}_{252}(\sha(\mathtt{DCHF}))$ (quiet
+    modes publish 113 fixed-base dummies). Per-peer responses $\beta_r Q_j$
+    ride on \texttt{MV\_FLIGHT} and fold into a rolling seal \texttt{beepHead}
+    (\texttt{DCHU}/\texttt{DCHZ}). \texttt{petNoiseHit} checks one candidate
+    in one ladder via $\rho_r^{-1}\bmod\ell$; to distinguish walking from
+    sprinting, the client tests both the ordinary response (one ladder) and
+    the sprint-twisted response (one ladder to apply the public twist plus one
+    ladder inside \texttt{petNoiseHit}).
+  \item \emph{Depth-8 Merkle tree and universal wire point gating.}
+    Wire version~7 returned the flight tree from depth~9 to depth~8 (256
+    leaves: 0--31 for $T$, 32 for $Q$, zero-padded 33--127 folded with
+    precomputed subtree constants, and 128 noise leaves in 128--255); wire
+    version~8 (\texttt{8c6a7da}) tightened $N$ to 113 leaves (128--240) and
+    zero-padded leaves 241--255. Splitting $T{+}Q$ (left
+    half) from $N$ (right half) lets disputes rebuild the root from a single
+    32-byte complementary subtree hash. \texttt{pointAcceptable} gates $Q$ on
+    \texttt{MV\_COMMIT} and every $T$ and $N$ entry on \texttt{MV\_FLIGHT};
+    beep responses are gated for canonicality in \texttt{petNoiseHit} and
+    prosecuted at settlement.
+  \item \emph{Compact per-seat wire layout.}
+    Wire version~8 shrinks envelopes to $(p-1)$ peer banks
+    ($608 / 1{,}216 / 1{,}824$~bytes at $2 / 3 / 4$ seats) and flights to
+    $(p-1)$ beep responses ($32 / 64 / 96$~bytes) via a compact peer-slot
+    bijection omitting own and absent seats. Ordinary player-round payload
+    size dropped from 22,279~bytes before wire version~7 (per Dungeon Channel
+    commit \texttt{eb7a938}) to 7,783~bytes in wire version~7 to
+    \textbf{5,383 / 6,023 / 6,663~bytes} at 2 / 3 / 4 seats in wire version~8
+    (75.8\% below 22,279~bytes at two seats).
+  \item \emph{Five-arm settlement court and hardened seals.}
+    Terminal settlement hears five active envelope-dispute arms
+    (\texttt{MV\_ENVDISPUTE} arms 2--6): beam fraud on $T$ (arm~2), victim
+    $Q$ mismatch (arm~3), envelope box or off-roll seed fraud (arm~4),
+    noise-ball omission, fabrication, or gait fraud on $N$ (arm~5), and
+    garbled beep response (arm~6). Closed-epoch \texttt{MV\_QDISPUTE} is
+    restricted solely to \texttt{PHASE\_ENVWINDOW}; eligible empty-final-epoch
+    corpses (outside the zero-round reveal exception for qualifying
+    sight-admitted corpses, and excluding convicted or ejected seats) carry
+    $m_{i,0}$ verbatim in 65-byte \texttt{MV\_SEEDS} so arm~4 still reaches
+    mint-round kills; and sparse locator chains bind
+    $\mathrm{LE16}(\mathrm{round})$. The legacy 4,487-byte
+    \texttt{SightEvidence} state slot was removed in wire~v6, keeping encoded
+    states at $1{,}710 / 2{,}538 / 3{,}366$~bytes at 2 / 3 / 4 seats.
+  \item \emph{Wasm arithmetic and cache separation.}
+    The blob uses signed 10-limb radix-$2^{25.5}$ Karatsuba field arithmetic
+    (native \texttt{wasm32} \texttt{i64.mul}), projective Elligator~2 with
+    3-doubling cofactor clearing, and Montgomery batch inversion; client-only
+    exports add a precomputed Ed25519 fixed-base table and tile cache while
+    keeping every consensus entry point stateless so metered fuel never
+    depends on call history.
+\end{itemize}
+Because Dungeon Channel's \texttt{PET\_PAD} shrank from 128 to 32,
+\texttt{DCHP} was replaced by \texttt{DCHG}, \texttt{DCHH}, and
+\texttt{DCHN}, and dummies moved from Elligator~2 to fixed-base $s_k G$,
+wire-version-8 Dungeon Channel no longer reproduces the 55-element
+\texttt{1ad3b7f} flight fixture;
+it shares the \texttt{DCHT} element encoding, unclamped \texttt{mask252}
+ladder, and \texttt{DCHV} Merkle construction, and reproduces the wire-v8
+silent-read fixture of Appendix~\ref{app:v8fixture} byte-for-byte. The
+presence of these settlement arms is an implementation fact, not a formal
+proof that every adversarial schedule is covered.
 
-The current game retains the reconstruction pattern: its frontier binds a
-round's query and flight root; closed-epoch records bind step histories and
-spent PET seeds; query and envelope disputes reopen that authenticated data.
-The terminal settlement code collects further reveal material before its
-filing phase. These mechanisms live in \texttt{dungeon\_curve.cpp},
-\texttt{dungeon\_codec.hpp} and \texttt{dungeon\_core.cpp}. Their presence is
-an implementation fact, not a proof that every adversarial execution is
-covered.
-
-\paragraph{Exact reference costs.}
-The following counts follow from the standalone code. They exclude channel
-signatures, game state, transaction encoding and any hearing or envelope
-extension.
+\paragraph{Exact standalone costs.}
+The counts below follow directly from \texttt{src/fow.cpp} (excluding channel
+signatures, state framing, and hearing extensions):
 \begin{center}
-\begin{tabular}{lr}
+\small
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{lrr}
 \toprule
-Quantity & Count \\
+Quantity & Two-flight ($N{=}128$) & Silent read ($N_{\mathrm{sil}}{=}32$) \\
 \midrule
-Flight 1, one party & 4,128 bytes \\
-Flight 2, one party & 32 bytes \\
-Both directions, both flights & 8,320 bytes \\
-Hash-to-point calls per party & 129 \\
-Scalar multiplications outside hash-to-point per party & 258 \\
-Merkle sibling path & 256 bytes \\
-Point, 16-bit index and sibling path & 290 bytes \\
+Published set per party & 4,128~B ($S,Q$) & 1,024~B ($T$) + 32~B ($Q$) \\
+Per-peer response / bank & 32~B ($R$) & 608~B (bank, no reply) \\
+Two-party total payload & 8,320~B & 3,328~B \\
+Build ladders (excl.\ H2C) & 129 & 32 ($T$) + 1 ($Q$) + 32 (bank) \\
+Read / finish ladders / peer & 128 (\texttt{petFinish}) / 1 (\texttt{petFinishInv}) & 1 (\texttt{silObserverPad}) \\
+Merkle opening (depth 8) & 290~B (idx + pt + 8 hashes) & n/a in library (DCH tree: 290~B) \\
 \bottomrule
 \end{tabular}
 \end{center}
-The 258 scalar multiplications are 129 for building, one for responding and
-128 for finishing. Each hash-to-point also performs a cofactor-clearing
-ladder, giving 387 raw ladder calls per party in this uncached implementation.
-The 290-byte opening is not the size of a complete game dispute or transaction.
+Each \texttt{hashToPoint} adds one cofactor-clearing ladder in the uncached
+standalone library (while fixed-base dummies use one ladder and no Elligator~2).
+A 290-byte Merkle opening is not the size of a complete game dispute.
 
-\paragraph{Platform limits.}
-At Arcade platform revision \texttt{e20aff8f},
-\texttt{engine/judge/wasm\_judge.hpp} sets a per-call fuel cap of
-500,000,000 and a state-output buffer of 16,384 bytes~\cite{platformrepo}.
-These are different constraints. A historical measurement exceeding the old
-66.3M fuel limit does not establish that ZK verification is infeasible under the
-current cap. It also says nothing about every possible proof system or
-implementation. We report no current wall-clock, fuel or anonymity-set
-benchmark without a pinned executable, workload and reproducible measurement.
-The design trades in-round proving for later disclosure and adjudication; that
-trade-off remains meaningful without a universal cost-impossibility claim.
+\paragraph{Platform limits and pinned Wasmtime fuel measurements.}
+At Arcade platform revision \texttt{b093679d}~\cite{platformrepo},
+\texttt{wasm\_judge.hpp} sets a per-call consensus fuel cap of
+\texttt{kFuelCap = 500,000,000} and a state-output cap of
+\texttt{kStateOutputCap = 16,384}~bytes. Dungeon Channel ships a reproducible
+Wasmtime~46.0.1 whole-call fuel meter
+(\texttt{measure-whole-call.sh} under \texttt{blob/fuelhost/}) that replays
+real native matches against the stripped \texttt{blob/rules.wasm} artifact
+(196,704~bytes, SHA-256 \texttt{79e88e71...}) under the platform judge's store
+limits (64~MiB memory, $2^{20}$ table elements, fuel reset per call). Selected
+whole-call measurements from its manifest:
+\begin{center}
+\small
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{lrr}
+\toprule
+Metered \texttt{arcade\_apply\_move} call (\texttt{79e88e71}) & Wasmtime~46.0.1 fuel & Share of 500M cap \\
+\midrule
+\texttt{disclose-fog} (613 / 1,829~B, 2 / 4 seats) & 1,628,436 / 1,878,786 & 0.3--0.4\% \\
+\texttt{flight} (4,673 / 4,737~B, 2 / 4 seats) & 4,604,311 / 4,706,450 & 0.9\% \\
+\texttt{MV\_ENVDISPUTE} arm~2 (5,872~B) / arm~3 (4,816~B) & 5,440,684 / 3,297,673 & 1.1\% / 0.7\% \\
+\texttt{MV\_ENVDISPUTE} arm~5 (noise, 8,464~B) & 8,184,328 & 1.6\% \\
+\texttt{MV\_ENVDISPUTE} arm~6 (beep, 19,292~B) & 10,577,958 & 2.1\% \\
+\texttt{MV\_ENVDISPUTE} arm~4 (box, 21,340~B) & 11,335,184 & 2.3\% \\
+\texttt{court-reveal} (384-round live reveal) & 18,728,883 & 3.7\% \\
+Peak: \texttt{qdispute-c32-honest} (26,922~B) & 26,538,125 & 5.3\% (18.8$\times$ headroom) \\
+\bottomrule
+\end{tabular}
+\end{center}
+These measurements characterize Dungeon Channel's metered budget under this
+binary and Wasmtime version; they do not establish a universal impossibility
+claim against zero-knowledge verification under the 500M cap. The design
+trades in-round proving for later disclosure and bounded adjudication.
 
-\paragraph{What the tests establish.}
+\paragraph{What the standalone tests establish.}
 \texttt{make test} checks RFC~7748 known answers with test-side clamping,
-sampled subgroup membership, the exhaustive distinctness of the element
-points, honest directional membership, boundary cases, the fixture of
-Appendix~\ref{app:fixture}, the duplicate and forged-zero examples, and
-indexed Merkle openings with tampered witnesses. \texttt{make verify} runs
-the independent BigInt implementation over the same fixture and examples and
-adds the known-discrete-log counterexample. The fixtures check selected
-derivations and serialized bytes. They cannot prove privacy,
-completeness of a paper, equivalence to the current game, or absence of
-implementation defects. The subgroup checks test nonzero points as well as $\ell P=O$ and
-$x((\ell-1)P)=x(P)$. A zero output alone is ambiguous in an x-only ladder and
-would also accept an implementation returning zero for every input.
+sampled subgroup membership, exhaustive distinctness and
+\texttt{pointAcceptable} acceptance across all 65,536 element points,
+\texttt{pointAcceptable} rejection of all five small-order coordinates (also
+verifying $8x=0$) and non-canonical encodings ($p$, $p+1$, bit 255),
+\texttt{scalarInvModL} boundary and known-answer cases ($0$, $1$, $\ell-1$,
+$\ell$, $\ell+1$, all-\texttt{0xFF}), direct agreement of \texttt{petFinishInv}
+with \texttt{petFinish} on honest inputs alongside twist disagreement and
+forged-zero refusal, fixed-base dummy rotation, honest directed membership,
+indexed Merkle openings with tampered witnesses, the historical
+\texttt{1ad3b7f} fixture (Appendix~\ref{app:fixture}), and the wire-v8
+sealed-envelope silent-read fixture (Appendix~\ref{app:v8fixture}, including
+empty/full set counts, rounds 0 and 65535, out-of-beam silence, domain binding
+to seat/round, callback scan count and first-match selection, overlapping
+buffers, and point-gate refusal). \texttt{make verify} runs an independent
+from-scratch BigInt implementation over both fixtures (including direct checks
+of $\sigma_0$, $\sigma_1$, independently derived salt/opening, commitment,
+out-of-beam, and wrong-seat/round checks), \texttt{pointAcceptable},
+\texttt{scalarInvModL}, inverse finishing, twist disagreement, and the
+known-discrete-log break. Passing these checks verifies the tested arithmetic
+and encodings; it does not prove privacy or absence of implementation defects.
 
 \section{Related work and novelty boundary}
 \label{sec:prior}
 
 Commutative private matching predates this work by decades, including Meadows
-(1986) and Huberman, Franklin and Hogg (1999)~\cite{meadows86,hfh99}.
-Running membership in both directions is a specialization of that established
-construction. We claim no invention of the algebra, padding or hash-to-curve.
+(1986) and Huberman, Franklin and Hogg (1999)~\cite{meadows86,hfh99}. Running
+membership in both directions is a specialization of that construction, and
+deriving symmetric one-time pads from DH shared secrets is standard practice.
+We claim no invention of the algebra, padding, or hash-to-curve.
 
 Commitment-and-verify defences for hidden game state predate the
 cryptographic-PSI line. Baughman and Levine commit to each step's decision
@@ -458,67 +679,60 @@ Chambers et al.\ detect map hacks in peer-to-peer real-time strategy play by
 bit commitment and post-game verification~\cite{chambers05}.
 
 OpenConflict applied private set intersection with chaff padding to
-fog-of-war state distribution in real-time games in
-2011~\cite{openconflict}. Its proofs assume passive players; its discussion
-section already outlines signing all traffic, periodic signed commitments to
-actions, end-of-game disclosure to a verifying server, and committing to and
-later revealing the seed of the generator used in the set-intersection
-protocol, left there as future work. Narayanan et al.'s private proximity
-work treats asymmetric outputs, repeated invocation and online guessing by a
-malicious friend, not only honest-but-curious parties~\cite{narayanan11}.
-Neither private encounters nor directionality is a novelty claim here.
+fog-of-war state distribution in real-time games in 2011~\cite{openconflict}.
+Its proofs assume passive players; its discussion section outlines signing all
+traffic, periodic signed commitments to actions, end-of-game disclosure to a
+verifying server, and committing to and later revealing the generator seed of
+the set-intersection protocol. Narayanan et al.'s private proximity work
+treats asymmetric outputs, repeated invocation, and online guessing by a
+malicious friend~\cite{narayanan11}. Neither private encounters nor
+directionality is a novelty claim here.
 
 Thomson's 2020 article proposed private set intersection for sightings,
-salted position commitments on a blockchain and end-of-game disclosure of
-positions and actions for deterministic replay, and pointed to Xaya's game
+salted position commitments on a blockchain, and end-of-game disclosure of
+positions and actions for deterministic replay, pointing to Xaya's game
 channels as the setting~\cite{thomsonblog}. His publicly available PSI
 implementation was the practical starting point of this
-work~\cite{thomsonpsi}; that repository
-has since added a dispute layer which credits this design. The high-level
-combination of PSI and retrospective game checking therefore predates this
-artifact, and the seed-committed blinding that makes a transcript
-recomputable is OpenConflict's outline. Our contribution is the particular
-deterministic transcript format and its implementation with game
-adjudication, not the general idea of replaying a hidden game.
+work~\cite{thomsonpsi}; that repository has since added a dispute layer
+crediting this design. The high-level combination of PSI and retrospective
+game checking therefore predates this artifact, and seed-committed blinding is
+OpenConflict's outline. Our contribution is the concrete deterministic wire
+format, its sealed-envelope silent-read refinement, and its metered
+adjudication case study.
 
 Zero-knowledge proofs per action are the other road. Dark Forest hides
 positions behind hash commitments and attaches a zkSNARK validity proof to
 each on-chain action~\cite{darkforest}; Ingonyama's verifiable committed
 oblivious transfer is a later proof-based construction for the same
 mechanic~\cite{ingonyama24}. This design replaces in-round proving with
-disclosure and adjudication; \S\ref{sec:verification} states what that trade
-does and does not establish about cost.
+disclosure and adjudication (\S\ref{sec:verification}).
 
-Detection and penalties have their own literature. Aumann and Lindell formalize
-covert security; Asharov and Orlandi add publicly verifiable evidence of
-cheating~\cite{al07,ao12}. Faust et al.'s financially backed covert security
-already supports blockchain adjudication with checks reduced to a protocol
-message or, interactively, an instruction~\cite{fhks22}. Thus bounded checking
-and financial accountability are not themselves new. Our system also has not
-been proved to realize those formal security definitions.
+Detection and penalties have their own literature. Aumann and Lindell
+formalize covert security; Asharov and Orlandi add publicly verifiable
+evidence of cheating~\cite{al07,ao12}. Faust et al.'s financially backed
+covert security already supports blockchain adjudication with checks reduced
+to a protocol message or, interactively, an instruction~\cite{fhks22}. Bounded
+checking and financial accountability are not new, and our system has not been
+proved to realize those formal security definitions.
 
-Game channels provide the signed off-chain execution and dispute setting
-\cite{kraft16}. This artifact combines existing ideas under concrete execution
-and disclosure constraints. The comparison supports presenting it as an
-engineering case study with a conditional correctness proof. Establishing a
-stronger research novelty claim would require a precisely stated new theorem
-or demonstrated capability beyond these predecessors, with a corresponding
-proof or reproducible evaluation. That claim is not established here.
+Game channels provide the signed off-chain execution and dispute
+setting~\cite{kraft16}. This artifact combines existing ideas under concrete
+execution and disclosure constraints; the comparison supports presenting it as
+an engineering case study with conditional correctness proofs rather than a
+new cryptographic primitive.
 
 \section*{Acknowledgments}
 Edward Thomson's publicly available implementation was the practical starting
-point of this work. The
-cryptographic constructions and game-channel framework retain the attribution
-above. Code is credited to Xaya Developers; the paper's named authors are
-listed separately.
+point of this work. The cryptographic constructions and game-channel framework
+retain the attribution above. Code is credited to Xaya Developers; the paper's
+named authors are listed separately.
 
 \appendix
-\section{The fixture}
+\section{Historical two-flight fixture (\texttt{1ad3b7f}, 2026-08-01)}
 \label{app:fixture}
 Seed bytes $\mathtt{A0},\mathtt{A1},\ldots,\mathtt{BF}$ (byte $i$ is
 $\mathtt{A0}+i$); round 7; own element 10897, the Morton code of tile
-$(120,5)$; the 55 supplied codes, in the enumeration order the game produced
-them (the order does not affect the flight):
+$(120,5)$ on the historical $128\times 128$ map; the 55 supplied codes:
 10790, 10796, 10798, 10884, 10886, 10892, 10894, 10791, 10797, 10799, 10885,
 10887, 10893, 10895, 10802, 10808, 10810, 10896, 10898, 10904, 10906, 10777,
 10779, 10801, 10803, 10809, 10811, 10897, 10899, 10905, 10907, 10806, 10812,
@@ -539,9 +753,57 @@ Merkle root over flight 1 and $R$ & \texttt{81fdba4d86cb4be4dfc44adc3822dc9f} \\
 \bottomrule
 \end{tabular}
 \end{center}
-The game's own test suite at the fixture revision pinned the same root and
-the same first sibling of $R$ over these inputs. Since the own element is in
-the supplied set, \texttt{petFinish} returns 1.
+Since the own element lies in the supplied set, both \texttt{petFinish} and
+\texttt{petFinishInv} return 1.
+
+\section{Wire-version-8 sealed-envelope fixture (\texttt{79e88e71})}
+\label{app:v8fixture}
+Extracted directly from Dungeon Channel's pinned wire-version-8 implementation
+(\texttt{rules.wasm}, SHA-256 \texttt{79e88e71...}) on map seed
+\texttt{0x5EED1234} ($64\times 64$ map), round~7. Observer (seat~0) holds
+$m_{0,0}$ with byte $i = \mathtt{10}+i$, stands at spawn~0 $(21,10)$ facing
+West, and has 23 visible beam tiles (Morton codes, interleaving $x$ into odd
+bits and $y$ into even bits):
+541, 578, 584, 586, 577, 579, 585, 587, 609, 238, 580, 582, 588, 590, 612,
+614, 581, 583, 589, 591, 613, 594, 600.
+Victim (seat~1) holds $m_{1,0}$ with byte $i = \mathtt{50}+i$, stands at
+$(18,7)$ (Morton code~541, inside observer~0's beam) with action \texttt{0x00}
+and 19-byte opening tail (derived from $m_{1,0}$ via
+$\mathrm{pathSeed}_1=\sha(\mathtt{DCHA}\concat m_{1,0})$ and
+$\mathrm{salt}_7=\sha(\mathtt{DCHS}\concat\mathrm{pathSeed}_1\concat\mathrm{LE32}(7))[0\ldots 16)$)
+\[
+ \omega_{1,7} = \mathtt{12070019487aecb0b49a82968ddf62399c508b},
+\]
+under commitment
+\[
+ C_{1,7}=\sha(\mathtt{DCH1}\concat\mathtt{01}\concat\mathrm{LE16}(7)\concat\omega_{1,7}).
+\]
+\begin{center}
+\begin{minipage}{\linewidth}
+\centering
+\noindent Expected values, hexadecimal:\medskip\\
+\begin{tabular}{ll}
+\toprule
+$\sigma_0=\sha(\mathtt{DCHY}\concat m_{0,0})$ & \texttt{287233c9d943144909dafe89bda78da5} \\
+ & \texttt{3a6a01c17ec5699bdca7dfa000d81df7} \\
+$\sigma_1=\sha(\mathtt{DCHY}\concat m_{1,0})$ & \texttt{3a7f1aaa0fffb090e09dbc593ece946e} \\
+ & \texttt{5c0aeb9d50e2f85450a9edbcb22e8cac} \\
+$\sha$ of observer set $T_{0,7}$ (1,024~bytes) & \texttt{6316e72e11e6ad59993040d78bdada01} \\
+ & \texttt{ab196aff4487e5a8e3f88f64fd68bdba} \\
+Victim point $Q_{1,7}$ (32~bytes) & \texttt{3c5f9f29c903d6a60431229884da9c3e} \\
+ & \texttt{17d8a05ba376f3188ac84b729230d678} \\
+Commitment $C_{1,7}$ (32~bytes) & \texttt{e07e82ba3794cf159582f5ac3889be25} \\
+ & \texttt{e3381ea8c98dd34744fc9315a881cd65} \\
+$\sha$ of victim bank (608~bytes) & \texttt{87e44db2e7ed46ee09b7607b5b5b270b} \\
+ & \texttt{5cd74df79e121b0d46aaab2f27ed5a9d} \\
+\bottomrule
+\end{tabular}
+\end{minipage}
+\end{center}
+Both \texttt{tests/test\_fow.cpp} and \texttt{tests/verify-math.mjs} reproduce
+every digest above and verify that observer~0 silently recovers $\omega_{1,7}$
+in one ladder via \texttt{silObserverPad} and \texttt{silOpenBank}, while an
+out-of-beam element or mismatched seat/round recovers nothing.
 
 \begin{thebibliography}{99}
 \raggedright
@@ -561,14 +823,16 @@ security. RFC~7748, 2016. \url{https://www.rfc-editor.org/rfc/rfc7748}.
 RFC~9380, 2023. \url{https://www.rfc-editor.org/rfc/rfc9380}.
 \bibitem{fowrepo} Xaya Developers. Fog-of-war reference implementation and
 known-answer tests. \url{https://github.com/xaya/fog-of-war}.
-\bibitem{dchrepo} Xaya Developers. Dungeon Channel, revision
-\texttt{5b050fc24d76b45a97faa3ab8d8444d4d66c1718}.
+\bibitem{dchrepo} Xaya Developers. Dungeon Channel, wire version~8 (revision
+\texttt{881f7e4c0ee17a0939b5a180b42cd66daf8e1514};
+\texttt{blob/rules.wasm} SHA-256
+\texttt{79e88e715e78df69684c15143fd6261db10ff75dc241289cc6daee7353eaeaa2}).
 \url{https://github.com/xaya/arcade-dungeonchannel} (private repository;
-access on request). The fixture revision
+access on request). The historical fixture revision
 \texttt{1ad3b7fcec7f9b51221720e9de238cbdfbd204c8} (2026-08-01) lies outside
 its retained history.
 \bibitem{platformrepo} Xaya Developers. Arcade platform, revision
-\texttt{e20aff8f723a8d9fbdcfcf32d12fc5bbb3dc600e}.
+\texttt{b093679df8a21263ba745564a5d0b719035878a6}.
 \url{https://github.com/xaya/arcade-platform} (private repository; access on
 request).
 \bibitem{baughman01} N.~E. Baughman and B.~N. Levine. Cheat-proof playout

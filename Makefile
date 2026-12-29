@@ -11,14 +11,14 @@ build/test_fow: src/fow.cpp src/sha256.cpp tests/test_fow.cpp include/fow.hpp sr
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) $(INC) -o $@ src/fow.cpp src/sha256.cpp tests/test_fow.cpp
 
-# The C++ tests: RFC 7748 vectors, the subgroup identity, the protocol end to end,
-# and the historical Dungeon Channel fixture.
+# The C++ tests: RFC 7748 vectors, the subgroup identity, point gating, inverse
+# finishing, the historical 1ad3b7f fixture, and the wire-v8 silent-read fixture.
 test: build/test_fow
 	@./build/test_fow
 
 # The independent implementation: a from-scratch BigInt version written from the
-# paper's formulas and its stated encoding conventions, checked against the same
-# pinned vectors as the C++. Needs node only.
+# paper's formulas and encoding conventions, checked against the same pinned
+# vectors (1ad3b7f and wire-v8) as the C++. Needs node only.
 verify:
 	@node tests/verify-math.mjs
 
